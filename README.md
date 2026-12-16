@@ -129,6 +129,12 @@ HP, Canon, Epson, Brother, Xerox, Lexmark, Samsung, Kyocera, Pantum, Microsoft, 
 
 The disclaimers and notices above provide standard open-source risk disclosures and attribution information; they do not constitute formal legal advice. Consult qualified legal counsel if you require formal legal guidance for commercial, regulated, or enterprise deployment.
 
+## AI Usage Disclosure
+
+AI coding assistants were used under human direction (`David-BOOM`) during the development of OpenPrinterDriver to assist with technical research, architecture planning, implementation, automated testing, security review, and documentation.
+
+All code and documentation in this repository are produced clean-room against publicly published open standards (RFC and PWG specifications) and distributed under the [Apache License, Version 2.0](LICENSE). Consistent with the "AS IS" risk statement above, users should review, test, and verify behavior with their own printers and network environment before relying on it for daily or critical printing.
+
 ## License
 
 Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for the full license text and [NOTICE](NOTICE) for attribution and third-party trademark notices.
