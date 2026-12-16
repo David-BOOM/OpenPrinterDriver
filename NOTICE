@@ -1,0 +1,32 @@
+OpenPrinterDriver
+Copyright 2026 David-BOOM and OpenPrinterDriver Contributors
+
+This product includes software developed for the OpenPrinterDriver project
+(https://github.com/David-BOOM/OpenPrinterDriver).
+
+Open Standards Notice
+---------------------
+OpenPrinterDriver is an independent, clean-room open-source implementation
+built solely from publicly published open standards, including:
+- RFC 8010 / RFC 8011 (Internet Printing Protocol / IPP)
+- RFC 3995 / RFC 3996 (IPP Event Notifications)
+- PWG 5100.14 (IPP Everywhere) and PWG 5102.4 (PWG Raster Format)
+- RFC 6762 / RFC 6763 (mDNS / DNS-SD)
+- RFC 1179 (Line Printer Daemon / LPR)
+- Standard RAW TCP Port 9100 network printing
+
+OpenPrinterDriver contains no proprietary vendor source code, no
+reverse-engineered printer firmware, and no redistributed third-party
+vendor printer drivers.
+
+Trademark and Non-Affiliation Disclaimer
+----------------------------------------
+HP, Canon, Epson, Brother, Xerox, Lexmark, Samsung, Kyocera, Pantum,
+Microsoft, Windows, Apple, macOS, AirPrint, Mopria, Linux, CUPS, and PWG
+are trademarks or registered trademarks of their respective owners.
+
+All third-party company, product, operating system, and protocol names
+appear strictly for factual identification and interoperability
+description. OpenPrinterDriver is an independent open-source project and
+is not affiliated with, endorsed by, sponsored by, or officially
+supported by any of the aforementioned organizations.
