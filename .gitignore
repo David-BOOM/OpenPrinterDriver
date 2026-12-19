@@ -88,7 +88,7 @@ yarn-error.log*
 pnpm-debug.log*
 
 # Local spool, runtime state, and temp directories
-spool/
+/spool/
 .spool/
 local-spool/
 tmp/
