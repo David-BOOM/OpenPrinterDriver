@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenPrinterDriver</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <div id="sse-banner" class="sse-banner hidden" role="status" aria-live="polite">
+    <span class="sse-banner-text">Reconnecting to openprinterd...</span>
+    <button type="button" id="btn-sse-retry" class="btn btn-sm btn-ghost">Reconnect now</button>
+  </div>
+
+  <div id="auth-banner" class="alert-banner alert-danger hidden" role="alert" aria-live="assertive">
+    <div class="alert-banner-body">
+      <strong>Session sign-in required.</strong>
+      <span>Run <code class="mono">openprinterd run --open-ui</code> to open an authenticated local session.</span>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+        <path d="M6 9V4h12v5M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="6" y="14" width="12" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>
+      </svg>
+      <span class="brand-title">OpenPrinterDriver</span>
+      <span id="daemon-status-pill" class="daemon-pill" aria-live="polite">
+        <span class="status-mark status-mark-muted" aria-hidden="true"></span>
+        <span id="daemon-status-text" class="mono">Loopback IPP :16310</span>
+      </span>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="btn-theme-toggle" class="btn btn-ghost btn-icon-label" aria-label="Toggle color theme" title="Toggle light or dark theme">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span id="theme-toggle-label">Theme</span>
+      </button>
+      <button type="button" id="btn-open-add-printer" class="btn btn-primary">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span>Add Printer</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <nav class="nav-rail" aria-label="Primary navigation">
+      <button type="button" class="nav-item active" data-view="printers" aria-current="page">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M6 9V4h12v5M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="6" y="14" width="12" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>
+        </svg>
+        <span class="nav-label">Printers</span>
+        <span id="nav-printers-count" class="nav-count mono">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="direct-print">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M14 2v6h6M12 18v-6M9 15l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="nav-label">Direct Print</span>
+      </button>
+      <button type="button" class="nav-item" data-view="jobs">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span class="nav-label">Jobs</span>
+        <span id="nav-jobs-count" class="nav-count mono">0</span>
+      </button>
+      <button type="button" class="nav-item" data-view="diagnostics">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="nav-label">Diagnostics</span>
+      </button>
+    </nav>
+
+    <main id="main-content" class="content-area" tabindex="-1">
+      <div id="urgent-alerts" class="urgent-alerts" role="alert" aria-live="assertive"></div>
+
+      <!-- VIEW 1: PRINTERS HOME -->
+      <section id="view-printers" class="view-section" aria-labelledby="heading-printers">
+        <div class="section-header">
+          <div>
+            <h1 id="heading-printers">Paired Printers</h1>
+            <p class="section-subtitle">Live status, supplies, and OS print queues managed locally on 127.0.0.1.</p>
+          </div>
+          <div class="section-actions">
+            <button type="button" id="btn-refresh-printers" class="btn btn-secondary">Refresh</button>
+          </div>
+        </div>
+
+        <div id="printers-error" class="inline-banner banner-error hidden" role="alert"></div>
+        <div id="printers-container" aria-live="polite"></div>
+      </section>
+
+      <!-- VIEW 2: DIRECT PRINT -->
+      <section id="view-direct-print" class="view-section hidden" aria-labelledby="heading-direct-print">
+        <div class="section-header">
+          <div>
+            <h1 id="heading-direct-print">Direct Print</h1>
+            <p class="section-subtitle">Send PNG, JPEG, PWG Raster, URF, Plain Text, or PDF directly with live layout preview.</p>
+          </div>
+        </div>
+
+        <div id="direct-print-error" class="inline-banner banner-error hidden" role="alert"></div>
+        <div id="direct-print-pdf-notice" class="inline-banner banner-warning hidden" role="status"></div>
+
+        <form id="direct-print-form" class="direct-print-layout" novalidate>
+          <div class="panel direct-print-controls">
+            <div class="field-group">
+              <label for="dp-printer">Target printer</label>
+              <select id="dp-printer" name="printer_id" required></select>
+            </div>
+
+            <div class="field-group">
+              <label for="dp-file-input">Document or image file (max 256 MB)</label>
+              <div id="dp-dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dp-file-hint">
+                <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span id="dp-dropzone-label">Drop a PNG, JPEG, PWG, TXT, or PDF file here, or choose a file</span>
+                <span id="dp-file-meta" class="mono muted-text"></span>
+                <input id="dp-file-input" class="sr-only" type="file" name="file" accept=".png,.jpg,.jpeg,.pwg,.urf,.txt,.pdf,image/png,image/jpeg,text/plain,application/pdf">
+              </div>
+              <p id="dp-file-hint" class="field-hint">Files are streamed directly into the encrypted local spool and erased upon completion.</p>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label for="dp-color-mode">Color mode</label>
+                <select id="dp-color-mode" name="color_mode">
+                  <option value="color">Color</option>
+                  <option value="grayscale">Grayscale (8-bit)</option>
+                  <option value="bw-text">B&amp;W Text (Sharp 1-bit)</option>
+                  <option value="bw-photo">B&amp;W Photo (Dithered 1-bit)</option>
+                  <option value="auto">Auto</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="dp-dither-mode">B&amp;W dither method</label>
+                <select id="dp-dither-mode" name="dither_mode">
+                  <option value="floyd-steinberg">Floyd-Steinberg (Photo)</option>
+                  <option value="bayer">Ordered Bayer 4x4</option>
+                  <option value="threshold">Threshold (Sharp Text)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label for="dp-duplex">Two-sided (Duplex)</label>
+                <select id="dp-duplex" name="duplex">
+                  <option value="one-sided">One-sided (Simplex)</option>
+                  <option value="two-sided-long-edge">Two-sided — Long Edge (Book)</option>
+                  <option value="two-sided-short-edge">Two-sided — Short Edge (Notepad)</option>
+                  <option value="manual-long-edge">Guided Manual Duplex — Long Edge</option>
+                  <option value="manual-short-edge">Guided Manual Duplex — Short Edge</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="dp-media">Paper size</label>
+                <select id="dp-media" name="media">
+                  <option value="Letter">Letter (8.5 x 11 in)</option>
+                  <option value="A4">A4 (210 x 297 mm)</option>
+                  <option value="Legal">Legal (8.5 x 14 in)</option>
+                  <option value="A5">A5 (148 x 210 mm)</option>
+                  <option value="4x6">Photo 4x6 in</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field-group">
+                <label for="dp-nup">Pages per sheet (N-up)</label>
+                <select id="dp-nup" name="nup">
+                  <option value="1">1 page</option>
+                  <option value="2">2-up</option>
+                  <option value="4">4-up</option>
+                  <option value="6">6-up</option>
+                  <option value="9">9-up</option>
+                  <option value="16">16-up</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="dp-nup-order">Reading order</label>
+                <select id="dp-nup-order" name="nup_order">
+                  <option value="lrtb">Left to Right, Top to Bottom</option>
+                  <option value="rltb">Right to Left, Top to Bottom</option>
+                  <option value="tblr">Top to Bottom, Left to Right</option>
+                  <option value="tbrl">Top to Bottom, Right to Left</option>
+                </select>
+              </div>
+              <div class="field-group checkbox-align">
+                <label class="checkbox-label" for="dp-nup-border">
+                  <input id="dp-nup-border" type="checkbox" name="nup_border">
+                  <span>Draw N-up borders</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field-group">
+                <label for="dp-scale">Scaling</label>
+                <select id="dp-scale" name="scale_mode">
+                  <option value="fit">Fit to printable area</option>
+                  <option value="fill">Fill page</option>
+                  <option value="actual">Actual size (100%)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="dp-orientation">Orientation</label>
+                <select id="dp-orientation" name="orientation">
+                  <option value="auto">Auto</option>
+                  <option value="portrait">Portrait</option>
+                  <option value="landscape">Landscape</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="dp-quality">Print quality</label>
+                <select id="dp-quality" name="quality">
+                  <option value="3">Draft</option>
+                  <option value="4" selected>Normal</option>
+                  <option value="5">High</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-3">
+              <div class="field-group">
+                <label for="dp-pages">Page ranges (optional)</label>
+                <input id="dp-pages" type="text" name="page_ranges" class="mono" aria-describedby="dp-pages-hint">
+                <span id="dp-pages-hint" class="field-hint">Leave blank for all, or e.g. 1-3,5</span>
+              </div>
+              <div class="field-group">
+                <label for="dp-copies">Copies</label>
+                <input id="dp-copies" type="number" name="copies" class="mono" min="1" max="99" value="1">
+              </div>
+              <div class="field-group checkbox-align">
+                <label class="checkbox-label" for="dp-collate">
+                  <input id="dp-collate" type="checkbox" name="collate" checked>
+                  <span>Collate copies</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" id="btn-submit-print" class="btn btn-primary">Print Document</button>
+              <button type="button" id="btn-reset-print" class="btn btn-secondary">Reset Options</button>
+            </div>
+          </div>
+
+          <aside class="panel direct-print-preview" aria-label="Live sheet layout preview">
+            <div class="preview-header">
+              <h2>Sheet Layout Preview</h2>
+              <span id="preview-summary" class="mono muted-text">Letter · 1-up · Color</span>
+            </div>
+            <div class="preview-stage">
+              <canvas id="dp-preview-canvas" width="340" height="440" aria-label="Sheet layout and color mode preview"></canvas>
+            </div>
+            <p id="preview-caption" class="field-hint">Preview reflects selected paper aspect ratio, N-up imposition order, cell borders, and color/B&amp;W conversion.</p>
+          </aside>
+        </form>
+      </section>
+
+      <!-- VIEW 3: JOBS & MANUAL DUPLEX -->
+      <section id="view-jobs" class="view-section hidden" aria-labelledby="heading-jobs">
+        <div class="section-header">
+          <div>
+            <h1 id="heading-jobs">Print Jobs</h1>
+            <p class="section-subtitle">Encrypted local spool progress, manual duplex handoffs, and recovery alerts.</p>
+          </div>
+          <div class="section-actions">
+            <button type="button" id="btn-refresh-jobs" class="btn btn-secondary">Refresh</button>
+          </div>
+        </div>
+        <div id="jobs-error" class="inline-banner banner-error hidden" role="alert"></div>
+        <div id="jobs-container" aria-live="polite"></div>
+      </section>
+
+      <!-- VIEW 4: OS DIAGNOSTICS -->
+      <section id="view-diagnostics" class="view-section hidden" aria-labelledby="heading-diagnostics">
+        <div class="section-header">
+          <div>
+            <h1 id="heading-diagnostics">OS Print Diagnostics</h1>
+            <p class="section-subtitle">Read-only inspection of system queues. OpenPrinterDriver never modifies pre-existing vendor printers.</p>
+          </div>
+          <div class="section-actions">
+            <button type="button" id="btn-refresh-diagnostics" class="btn btn-secondary">Re-run Inspection</button>
+          </div>
+        </div>
+        <div id="diagnostics-error" class="inline-banner banner-error hidden" role="alert"></div>
+        <div id="diagnostics-container" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: ADD PRINTER WIZARD -->
+  <div id="modal-add-printer" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-add-title">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h2 id="modal-add-title">Add Network Printer</h2>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" data-close-modal="modal-add-printer" aria-label="Close Add Printer dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="wizard-toolbar">
+          <button type="button" id="btn-run-discover" class="btn btn-primary">Scan Local Network</button>
+          <span id="discover-status" class="muted-text" aria-live="polite"></span>
+        </div>
+
+        <form id="probe-form" class="probe-bar" novalidate>
+          <div class="field-group probe-host">
+            <label for="probe-host">Add manually by LAN IP address</label>
+            <input id="probe-host" type="text" class="mono" autocomplete="off" inputmode="decimal">
+          </div>
+          <div class="field-group probe-port">
+            <label for="probe-port">Port</label>
+            <input id="probe-port" type="number" class="mono" min="1" max="65535" value="631">
+          </div>
+          <div class="probe-submit">
+            <button type="submit" id="btn-run-probe" class="btn btn-secondary">Probe IP</button>
+          </div>
+        </form>
+
+        <div id="discover-error" class="inline-banner banner-error hidden" role="alert"></div>
+
+        <div class="field-group">
+          <label class="checkbox-label" for="pair-create-queue">
+            <input id="pair-create-queue" type="checkbox" checked>
+            <span>Also create an OpenPrinterDriver OS print queue (print from any app via Ctrl+P / Cmd+P)</span>
+          </label>
+        </div>
+
+        <div id="discover-results" aria-live="polite"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: QUIRKS / CALIBRATION DRAWER -->
+  <div id="modal-quirks" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-quirks-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="modal-quirks-title">Printer Calibration &amp; Quirks</h2>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" data-close-modal="modal-quirks" aria-label="Close calibration dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <form id="quirks-form" class="modal-body" novalidate>
+        <p id="quirks-printer-label" class="muted-text"></p>
+        <div id="quirks-error" class="inline-banner banner-error hidden" role="alert"></div>
+
+        <label class="checkbox-label" for="q-disable-expect">
+          <input id="q-disable-expect" type="checkbox">
+          <span>Disable HTTP Expect: 100-continue (recommended for HP Smart Tank / older InkJet firmware)</span>
+        </label>
+        <label class="checkbox-label" for="q-force-buffered">
+          <input id="q-force-buffered" type="checkbox">
+          <span>Force buffered Content-Length (disable chunked transfer encoding)</span>
+        </label>
+        <label class="checkbox-label" for="q-force-close">
+          <input id="q-force-close" type="checkbox">
+          <span>Force Connection: close after each IPP request</span>
+        </label>
+        <label class="checkbox-label" for="q-force-ipp11">
+          <input id="q-force-ipp11" type="checkbox">
+          <span>Force IPP 1.1 compatibility mode</span>
+        </label>
+        <label class="checkbox-label" for="q-disable-create-job">
+          <input id="q-disable-create-job" type="checkbox">
+          <span>Use single-request Print-Job instead of Create-Job + Send-Document</span>
+        </label>
+
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label for="q-sheet-back">Duplex sheet-back orientation</label>
+            <select id="q-sheet-back">
+              <option value="">Auto (from printer IPP attributes)</option>
+              <option value="normal">Normal</option>
+              <option value="flipped">Flipped</option>
+              <option value="rotated">Rotated (180 deg)</option>
+              <option value="manual-tumble">Manual tumble</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="q-preferred-format">Preferred print format</label>
+            <select id="q-preferred-format">
+              <option value="">Auto (best negotiated format)</option>
+              <option value="image/pwg-raster">PWG Raster (image/pwg-raster)</option>
+              <option value="image/urf">Apple Raster (image/urf)</option>
+              <option value="application/PCLm">Mopria PCLm (application/PCLm)</option>
+              <option value="application/pdf">Native PDF (application/pdf)</option>
+              <option value="application/vnd.hp-PCL">Legacy PCL 5e (application/vnd.hp-PCL)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="q-wake-delay">Wi-Fi sleep wake retry delay (ms)</label>
+          <input id="q-wake-delay" type="number" class="mono" min="0" max="30000" value="0">
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary modal-close" data-close-modal="modal-quirks">Cancel</button>
+          <button type="submit" id="btn-save-quirks" class="btn btn-primary">Save Calibration</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CERT-CHANGED SPKI VERIFICATION -->
+  <div id="modal-retrust" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-retrust-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="modal-retrust-title">Verify Changed Printer TLS Certificate</h2>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" data-close-modal="modal-retrust" aria-label="Close certificate verification dialog">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <form id="retrust-form" class="modal-body" novalidate>
+        <div class="inline-banner banner-error" role="alert">
+          <strong>Printing paused for security.</strong> The IPPS TLS certificate presented by <span id="retrust-printer-name"></span> does not match the pinned fingerprint. OpenPrinterDriver will never downgrade to unencrypted IPP.
+        </div>
+        <div id="retrust-error" class="inline-banner banner-error hidden" role="alert"></div>
+
+        <div class="spki-compare">
+          <div class="spki-box">
+            <span class="spki-label">Previously pinned SPKI SHA-256</span>
+            <code id="retrust-old-spki" class="mono spki-value"></code>
+          </div>
+          <div class="spki-box">
+            <span class="spki-label">Newly presented SPKI SHA-256</span>
+            <code id="retrust-new-spki" class="mono spki-value"></code>
+          </div>
+        </div>
+
+        <p class="field-hint">This can happen after a printer firmware update or factory reset. Confirm this change only if you recognize the printer on your local network.</p>
+
+        <label class="checkbox-label" for="retrust-confirm-check">
+          <input id="retrust-confirm-check" type="checkbox" required>
+          <span>I verified this printer certificate change and want to pin the new SPKI fingerprint</span>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary modal-close" data-close-modal="modal-retrust">Keep Paused</button>
+          <button type="submit" id="btn-confirm-retrust" class="btn btn-danger">Re-Trust &amp; Resume</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
