@@ -2,14 +2,14 @@
 .SYNOPSIS
     Idempotent, non-destructive Windows installer wrapper for OpenPrinterDriver.
 .DESCRIPTION
-    Thin wrapper around `openprinterd install` (or `openprinterd run --open-ui` with -Portable).
+    Thin wrapper around `openprinterd install` (or `openprinterd ui` with -Portable).
     Never alters pre-existing Windows printers, ports, or vendor drivers.
 .PARAMETER BinaryPath
     Optional explicit path to openprinterd.exe.
 .PARAMETER DryRun
     Preview exact service/queue actions without modifying the system.
 .PARAMETER Portable
-    Launch zero-admin portable mode (`openprinterd run --open-ui`) instead of installing a Windows Service.
+    Launch zero-admin portable mode (`openprinterd ui`, Native Desktop UI with port 16311 closed) instead of installing a Windows Service.
 #>
 [CmdletBinding()]
 param(
@@ -55,7 +55,7 @@ try {
 
 if ($Portable) {
     Write-Host "Starting OpenPrinterDriver in zero-admin portable mode..."
-    & $bin run --open-ui
+    & $bin ui
     exit $LASTEXITCODE
 }
 

@@ -31,6 +31,13 @@ OpenPrinterDriver ships as a single static `CGO_ENABLED=0` binary. Launching `op
 
 ### 1. Build from Source
 
+Prerequisites: **Go 1.27+** (no C compiler or CGO needed).
+
+```sh
+git clone https://github.com/David-BOOM/OpenPrinterDriver.git
+cd OpenPrinterDriver
+```
+
 Windows (PowerShell):
 
 ```powershell
@@ -157,7 +164,7 @@ openprinterd uninstall
 - **No security compromises:** Never asks you to disable Secure Boot or Driver Signature Enforcement (DSE).
 - **Windows Protected Print Mode (WPP) compatible:** Uses Microsoft's inbox signed `Microsoft IPP Class Driver`, staying compatible with both Windows Ready Print and strict WPP mode.
 - **Non-destructive by default:** Never modifies, disables, or removes your pre-existing OS printers, ports, or vendor drivers. OpenPrinterDriver queues install side-by-side and include a read-only WSD diagnostic check.
-- **Clean uninstall:** Tracks only OpenPrinterDriver-owned queues in `manifest.json` with ownership tags and removes only those queues with zero DriverStore or CUPS residue.
+- **Clean uninstall:** Tracks only OpenPrinterDriver-owned queues in `owned_queues.json` with ownership tags and removes only those queues with zero DriverStore or CUPS residue.
 
 ## CLI Reference
 
@@ -230,6 +237,36 @@ Key design choices:
 - **4-Signal Discovery & 6-Tier Identity Graph (`internal/discovery` + `internal/identity`):** Combines mDNS/DNS-SD (plus native `dnsapi` on Windows), WS-Discovery (UDP 3702), SNMP Printer-MIB, and OS ARP/subnet probing to match devices by hardware identity (`printer-uuid` -> serial -> MAC -> `wsd_uuid` -> TLS SPKI -> soft key) and survive DHCP lease changes.
 - **Pure-Go Raster Pipeline (`internal/raster`):** Encodes PWG Raster (`image/pwg-raster`), Apple URF (`image/urf`), PCLm (`application/PCLm`), and PCL5e with zero Ghostscript/Poppler dependencies, handling N-up imposition, BT.709 grayscale, 1-bit dithering (`black_1` or `sgray_8`), and hardware/manual duplex transforms.
 - **Encrypted WAL Spool (`internal/spool` + `internal/security`):** Encrypts queued payloads with per-job 256-bit AES-256-GCM keys inside ACL-protected directories, tracks job state in an atomic WAL, and cryptographically wipes `.enc`/`.key` files before exposing terminal completion or cancellation state.
+
+## Development & Verification
+
+Run the full test suite, cross-OS static checks, native Go fuzz targets, and 6-target static builds:
+
+```sh
+# Full test suite (14 packages, zero writes to real OS printers)
+go test -count=1 ./...
+
+# Cross-OS vet
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go vet ./...
+CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go vet ./...
+
+# Native Go fuzz targets
+go test -fuzz=FuzzHostAndSSRFGuard -fuzztime=10s ./internal/security/...
+go test -fuzz=FuzzParsePWGRaster   -fuzztime=10s ./internal/raster/...
+go test -fuzz=FuzzParseMDNS        -fuzztime=10s ./internal/discovery/...
+go test -fuzz=FuzzParseWSDiscovery -fuzztime=10s ./internal/discovery/...
+go test -fuzz=FuzzParseIPP         -fuzztime=10s ./internal/ipp/...
+```
+
+Cross-compile any target with `CGO_ENABLED=0`:
+
+```sh
+for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+  GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 \
+    go build -trimpath -ldflags="-s -w" -o "dist/openprinterd-${target/\//-}" ./cmd/openprinterd
+done
+```
 
 ## Documentation
 

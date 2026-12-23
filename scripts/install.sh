@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Idempotent, non-destructive macOS/Linux installer wrapper for OpenPrinterDriver.
-# Thin wrapper around `openprinterd install` (or `openprinterd run --open-ui` with --portable).
+# Thin wrapper around `openprinterd install` (or `openprinterd ui` with --portable).
 # Never modifies pre-existing CUPS queues or drivers.
 
 set -eu
@@ -68,7 +68,7 @@ BIN=$(resolve_binary)
 
 if [ "$PORTABLE" -eq 1 ]; then
     printf 'Starting OpenPrinterDriver in portable mode...\n'
-    exec "$BIN" run --open-ui
+    exec "$BIN" ui
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then

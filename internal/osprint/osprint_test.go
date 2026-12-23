@@ -188,7 +188,7 @@ func TestOwnershipManifestF6Guard(t *testing.T) {
 	}
 
 	preExisting := []string{
-		"HP091808 (HP Smart Tank 660-670 series)",
+		"HP000000 (HP Smart Tank 660-670 series)",
 		"Microsoft Print to PDF",
 		"HP Smart Tank 660",
 	}
@@ -387,7 +387,7 @@ func TestDiagnosticParsers(t *testing.T) {
 
 	// Windows JSON array with WSD queue + OPD-owned queue.
 	winJSON := `[
-		{"Name":"HP091808 (HP Smart Tank 660-670 series)","DriverName":"HP Smart Tank 660-670 series PCL-3","PortName":"WSD-12345678-abcd","PortDesc":"WSD Port","Comment":"","PrinterStatus":"Normal"},
+		{"Name":"HP000000 (HP Smart Tank 660-670 series)","DriverName":"HP Smart Tank 660-670 series PCL-3","PortName":"WSD-12345678-abcd","PortDesc":"WSD Port","Comment":"","PrinterStatus":"Normal"},
 		{"Name":"OPD HP 660","DriverName":"Microsoft IPP Class Driver","PortName":"http://127.0.0.1:16310/ipp/printers/hp-660","PortDesc":"IPP","Comment":"Managed by OpenPrinterDriver (hp-660)","PrinterStatus":"Normal"}
 	]`
 	winQueues, err := ParseWindowsPrintersJSON([]byte(winJSON), owned)

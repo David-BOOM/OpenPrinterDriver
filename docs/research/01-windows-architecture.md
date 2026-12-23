@@ -1,5 +1,7 @@
 # 01 — Windows Printing Architecture Research
 
+> **Historical snapshot:** Phase 1 pre-implementation research report. Early draft port numbers (e.g., `16311`/`16312`) and Web-UI-first drafts were later finalized in [`README.md`](../../README.md) and [`docs/SECURITY.md`](../SECURITY.md) as `:16310` loopback IPP, default Native UI over OS-ACL local IPC, and opt-in `:16311` Web UI.
+
 **Project:** OpenPrinterDriver  
 **Scope:** Windows 10/11 (2025–2026) print stack evolution, root causes of WSD/V4 "false Ready" failures, comparative evaluation of zero-trouble Windows integration paths, exact `Microsoft IPP Class Driver` contract, and clean install/uninstall/status architecture.  
 **Verification Basis:** Microsoft Learn documentation, IETF/PWG IPP standards (RFC 8011, RFC 3995, PWG 5100.14, PWG 5102.4), and live **read-only** probes on **Windows 11 Pro Build 26300 (x64)** (`DriverStore` INF/XML/PPD/GPD packages, `Printing.admx`/`Printing.adml`, `PrintManagement` PowerShell/CIM metadata, and active Print Spooler configuration).

@@ -1,5 +1,7 @@
 # OpenPrinterDriver — Prior Art, Tech Stack & Pre-Design Security Threat Model
 
+> **Historical snapshot:** Phase 1 pre-implementation research report. Early draft port numbers (e.g., `16311`/`16312`) and Web-UI-first drafts were later finalized in [`README.md`](../../README.md) and [`docs/SECURITY.md`](../SECURITY.md) as `:16310` loopback IPP, default Native UI over OS-ACL local IPC, and opt-in `:16311` Web UI.
+
 > **Scope:** Prior art & open-source landscape, Windows 11 native capabilities (Ponytail Rung 4), tech stack decision matrix (Go 1.27 vs Rust 1.98 vs C#/.NET 10 NativeAOT vs Hybrid), and CSO-grade pre-design security threat model.  
 > **Design Constraints:** `/ponytail` (simplest working architecture, stdlib/native first, minimal dependencies, zero bloat), `/cso` (defense-in-depth, zero unsigned drivers, zero silent LAN trust), Windows 11 primary (optional cross-platform).  
 > **Available Local Toolchains:** Go 1.27.0, Rust/Cargo 1.98.1, .NET 10.0.403 (C#), Node 22.20.0, Python 3.12.9, CMake, Visual Studio 2022/18, Windows Kits 10.0.26100.0.
