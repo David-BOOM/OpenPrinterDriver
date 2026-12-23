@@ -9,10 +9,8 @@
 package nativeui
 
 import (
-	"bufio"
-	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -21,17 +19,15 @@ import (
 	"io"
 	"math"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/David-BOOM/OpenPrinterDriver/internal/identity"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/osprint"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/raster"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
@@ -195,14 +191,17 @@ func (c *Controller) RefreshAll(ctx context.Context) error {
 	printers, pErr := c.backend.ListPrinters(ctx)
 	jobs, jErr := c.backend.ListJobs(ctx)
 
-	sort.Slice(printers, func(i, j int) bool {
-		return strings.ToLower(printers[i].DisplayName) < strings.ToLower(printers[j].DisplayName)
+	slices.SortFunc(printers, func(a, b webui.PrinterView) int {
+		return cmp.Compare(strings.ToLower(a.DisplayName), strings.ToLower(b.DisplayName))
 	})
-	sort.Slice(jobs, func(i, j int) bool {
-		if !jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
-			return jobs[i].CreatedAt.After(jobs[j].CreatedAt)
+	slices.SortFunc(jobs, func(a, b webui.JobView) int {
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			if a.CreatedAt.After(b.CreatedAt) {
+				return -1
+			}
+			return 1
 		}
-		return jobs[i].ID > jobs[j].ID
+		return cmp.Compare(b.ID, a.ID)
 	})
 
 	c.mu.Lock()
@@ -687,7 +686,7 @@ func RenderPreviewImageWithError(filePath string, opts webui.PrintOptions, width
 	if cleanPath != "" {
 		pages, decodeErr = decodePreviewFile(cleanPath, ropts)
 	} else {
-		pages = generateSamplePreviewPages(ropts, maxInt(4, normOpts.NUp))
+		pages = generateSamplePreviewPages(ropts, max(4, normOpts.NUp))
 	}
 
 	if decodeErr != nil || len(pages) == 0 {
@@ -771,14 +770,14 @@ func generateSamplePreviewPages(ropts raster.JobOptions, count int) []raster.Pag
 			continue
 		}
 		sample := fmt.Sprintf("OpenPrinterDriver Preview — Page %d\n\nMedia: %s\nN-Up: %d pages/sheet\nDuplex: %s\nColor: %s (%s)\n\nThe quick brown fox jumps over the lazy dog.\n0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n",
-			i+1, ropts.MediaName, maxInt(1, ropts.NUp), ropts.Duplex, ropts.ColorMode, ropts.DitherMode)
+			i+1, ropts.MediaName, max(1, ropts.NUp), ropts.Duplex, ropts.ColorMode, ropts.DitherMode)
 		rendered, err := raster.RenderPlainText(strings.NewReader(sample), ropts)
 		if err == nil && len(rendered) > 0 {
 			// Add a small distinct accent stripe per page so N-up cell order is visually unmistakable.
 			accent := previewAccentColor(i)
 			img := rendered[0].Image
 			b := img.Bounds()
-			stripeH := maxInt(12, b.Dy()/14)
+			stripeH := max(12, b.Dy()/14)
 			for y := 8; y < 8+stripeH && y < b.Dy()-8; y++ {
 				for x := 8; x < b.Dx()-8; x++ {
 					img.SetNRGBA(x, y, accent)
@@ -825,7 +824,7 @@ func composeSinglePreviewSheet(src *image.NRGBA, opts webui.PrintOptions, dpi in
 	sheet := image.NewNRGBA(image.Rect(0, 0, sheetW, sheetH))
 	fillSolidNRGBA(sheet, color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})
 
-	margin := maxInt(4, minInt(sheetW, sheetH)/24)
+	margin := max(4, min(sheetW, sheetH)/24)
 	dstRect := image.Rect(margin, margin, sheetW-margin, sheetH-margin)
 	blitScaled(sheet, dstRect, src, opts.ScaleMode)
 	return sheet
@@ -855,9 +854,9 @@ func framePreviewSheet(sheet *image.NRGBA, width, height int) *image.NRGBA {
 		return canvas
 	}
 
-	pad := maxInt(10, minInt(width, height)/20)
-	availW := maxInt(16, width-2*pad)
-	availH := maxInt(16, height-2*pad)
+	pad := max(10, min(width, height)/20)
+	availW := max(16, width-2*pad)
+	availH := max(16, height-2*pad)
 
 	sw := sheet.Bounds().Dx()
 	sh := sheet.Bounds().Dy()
@@ -865,8 +864,8 @@ func framePreviewSheet(sheet *image.NRGBA, width, height int) *image.NRGBA {
 	if scale <= 0 {
 		scale = 1
 	}
-	dw := maxInt(1, int(math.Round(float64(sw)*scale)))
-	dh := maxInt(1, int(math.Round(float64(sh)*scale)))
+	dw := max(1, int(math.Round(float64(sw)*scale)))
+	dh := max(1, int(math.Round(float64(sh)*scale)))
 	x0 := (width - dw) / 2
 	y0 := (height - dh) / 2
 	paperRect := image.Rect(x0, y0, x0+dw, y0+dh)
@@ -899,12 +898,12 @@ func blitScaled(dst *image.NRGBA, dstRect image.Rectangle, src *image.NRGBA, mod
 		targetW, targetH = sw, sh
 	case raster.ScaleFill:
 		s := math.Max(float64(dw)/float64(sw), float64(dh)/float64(sh))
-		targetW = maxInt(1, int(math.Round(float64(sw)*s)))
-		targetH = maxInt(1, int(math.Round(float64(sh)*s)))
+		targetW = max(1, int(math.Round(float64(sw)*s)))
+		targetH = max(1, int(math.Round(float64(sh)*s)))
 	default: // ScaleFit
 		s := math.Min(float64(dw)/float64(sw), float64(dh)/float64(sh))
-		targetW = maxInt(1, int(math.Round(float64(sw)*s)))
-		targetH = maxInt(1, int(math.Round(float64(sh)*s)))
+		targetW = max(1, int(math.Round(float64(sw)*s)))
+		targetH = max(1, int(math.Round(float64(sh)*s)))
 	}
 
 	ox := dstRect.Min.X + (dw-targetW)/2
@@ -973,33 +972,10 @@ func drawRectOutline(img *image.NRGBA, r image.Rectangle, c color.NRGBA) {
 func detectFileContentType(path string, r io.Reader) string {
 	var head [16]byte
 	n, _ := io.ReadFull(r, head[:])
-	b := head[:n]
-	switch {
-	case len(b) >= 4 && string(b[:4]) == raster.PWGSyncWord:
-		return raster.FormatPWGRaster
-	case len(b) >= 8 && string(b[:8]) == raster.URFMagic:
-		return raster.FormatURF
-	case len(b) >= 8 && bytes.Equal(b[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}):
-		return raster.FormatPNG
-	case len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF:
-		return raster.FormatJPEG
-	case len(b) >= 5 && string(b[:5]) == "%PDF-":
-		return raster.FormatPDF
+	if ct := raster.DetectFormat(path, head[:n]); ct != "" {
+		return ct
 	}
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".png":
-		return raster.FormatPNG
-	case ".jpg", ".jpeg":
-		return raster.FormatJPEG
-	case ".pwg":
-		return raster.FormatPWGRaster
-	case ".urf":
-		return raster.FormatURF
-	case ".pdf":
-		return raster.FormatPDF
-	default:
-		return raster.FormatTextPlain
-	}
+	return raster.FormatTextPlain
 }
 
 // --- Shared truthful presentation & prompt builders ---
@@ -1139,69 +1115,20 @@ func CertMismatchPrompt(printerName, oldSPKI, newSPKI, host string) (title strin
 
 // --- In-process EventHub subscriber (zero TCP sockets, triggers adaptive polling) ---
 
-type pipeEventWriter struct {
-	hdr http.Header
-	pw  *io.PipeWriter
-}
-
-func (w *pipeEventWriter) Header() http.Header         { return w.hdr }
-func (w *pipeEventWriter) WriteHeader(int)             {}
-func (w *pipeEventWriter) Write(p []byte) (int, error) { return w.pw.Write(p) }
-func (w *pipeEventWriter) Flush()                      {}
-
 func watchLocalEventHub(ctx context.Context, hub *webui.EventHub, onEvent func(webui.Event)) error {
-	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://inproc.local/events", nil)
-	if err != nil {
-		_ = pr.Close()
-		_ = pw.Close()
-		return err
-	}
-	w := &pipeEventWriter{hdr: make(http.Header), pw: pw}
-	go func() {
-		defer pw.Close()
-		hub.ServeHTTP(w, req)
-	}()
-	go func() {
-		<-ctx.Done()
-		_ = pr.Close()
-	}()
-
-	scanner := bufio.NewScanner(pr)
-	scanner.Buffer(make([]byte, 4096), 256*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
-			continue
-		}
-		var ev webui.Event
-		if err := json.Unmarshal([]byte(payload), &ev); err == nil && ev.Type != "" {
-			onEvent(ev)
+	ch, cancel := hub.Subscribe()
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if ev.Type != "" {
+				onEvent(ev)
+			}
 		}
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return scanner.Err()
 }
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-// Helper ensuring identity import stays used across build tags cleanly.
-var _ = identity.TransportIPPS

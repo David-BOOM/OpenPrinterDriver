@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
 )
 
 func TestCommandInjectionRegressionSuite(t *testing.T) {
@@ -220,16 +222,28 @@ func TestOwnershipManifestF6Guard(t *testing.T) {
 		}
 	}
 
-	// Corrupt manifest detection.
+	// Corrupt manifest detection (written with private ACL so Load parses schema).
 	corruptDir := filepath.Join(t.TempDir(), "corrupt")
-	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+	if err := security.EnsurePrivateDir(corruptDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(corruptDir, ManifestFileName), []byte(`{"schema_version":99}`), 0o600); err != nil {
+	if err := security.WritePrivateFileAtomic(filepath.Join(corruptDir, ManifestFileName), []byte(`{"schema_version":99}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewManifest(corruptDir).Load(); !errors.Is(err, ErrCorruptManifest) {
 		t.Errorf("wrong schema_version got %v, want ErrCorruptManifest", err)
+	}
+
+	// Unprotected manifest permissions must be rejected by OpenPrivateFile (DiD #1/#2).
+	insecureDir := filepath.Join(t.TempDir(), "insecure")
+	if err := os.MkdirAll(insecureDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(insecureDir, ManifestFileName), []byte(`{"schema_version":1,"queues":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewManifest(insecureDir).Load(); !errors.Is(err, security.ErrInsecurePermissions) {
+		t.Errorf("unprotected manifest got %v, want ErrInsecurePermissions", err)
 	}
 }
 

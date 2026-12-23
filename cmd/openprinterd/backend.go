@@ -850,6 +850,22 @@ func (d *Daemon) PairPrinter(ctx context.Context, req webui.AddPrinterRequest) (
 		pinnedSPKI = ident.TLSSPKISHA256
 	}
 
+	// CSO-01: When IPPS is available or a TLS SPKI pin is established, retain
+	// ONLY TransportIPPS endpoints so pairing and subsequent delivery never
+	// silently downgrade to plaintext IPP/RAW9100/LPR515.
+	if pinnedSPKI != "" || hasTransport(validatedEPs, identity.TransportIPPS) {
+		var ippsOnly []identity.Endpoint
+		for _, ep := range validatedEPs {
+			if ep.Transport == identity.TransportIPPS {
+				ippsOnly = append(ippsOnly, ep)
+			}
+		}
+		if len(ippsOnly) == 0 {
+			return nil, fmt.Errorf("%w: pinned TLS certificate requires at least one IPPS endpoint", webui.ErrBadRequest)
+		}
+		validatedEPs = ippsOnly
+	}
+
 	// Best-effort live IPP enrichment if capabilities or SPKI pin are missing on IPP/IPPS.
 	if len(caps.DocumentFormats) == 0 || (pinnedSPKI == "" && hasTransport(validatedEPs, identity.TransportIPPS)) {
 		probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -1250,8 +1266,11 @@ func (d *Daemon) SubmitPrintJob(ctx context.Context, req webui.SubmitPrintReques
 	}
 
 	rOpts := req.Options.ToRasterJobOptions()
-	if rOpts.Copies <= 0 {
+	if rOpts.Copies == 0 {
 		rOpts.Copies = 1
+	}
+	if rOpts.Copies < 1 || rOpts.Copies > 999 {
+		return nil, fmt.Errorf("%w: copies must be between 1 and 999 (got %d)", webui.ErrBadRequest, rOpts.Copies)
 	}
 	if rOpts.NUp <= 0 {
 		rOpts.NUp = 1
@@ -1271,7 +1290,7 @@ func (d *Daemon) SubmitPrintJob(ctx context.Context, req webui.SubmitPrintReques
 
 	docFormat := strings.TrimSpace(req.ContentType)
 	if docFormat == "" || strings.EqualFold(docFormat, "application/octet-stream") {
-		docFormat = guessFormatFromName(req.DocumentName)
+		docFormat = raster.DetectFormat(req.DocumentName, nil)
 	}
 	docName := security.StripControlAndBidi(strings.TrimSpace(req.DocumentName), 128)
 	if docName == "" {
@@ -1286,8 +1305,8 @@ func (d *Daemon) SubmitPrintJob(ctx context.Context, req webui.SubmitPrintReques
 	return &jv, nil
 }
 
-func (d *Daemon) CancelJob(ctx context.Context, id string) (*webui.JobView, error) {
-	if err := d.spool.Cancel(ctx, id); err != nil {
+func (d *Daemon) runJobAction(id string, fn func() error) (*webui.JobView, error) {
+	if err := fn(); err != nil {
 		return nil, mapSpoolError(err)
 	}
 	j, ok := d.spool.GetJob(id)
@@ -1296,42 +1315,22 @@ func (d *Daemon) CancelJob(ctx context.Context, id string) (*webui.JobView, erro
 	}
 	jv := d.jobToView(j)
 	return &jv, nil
+}
+
+func (d *Daemon) CancelJob(ctx context.Context, id string) (*webui.JobView, error) {
+	return d.runJobAction(id, func() error { return d.spool.Cancel(ctx, id) })
 }
 
 func (d *Daemon) RetryJob(ctx context.Context, id string) (*webui.JobView, error) {
-	if err := d.spool.RetryNow(ctx, id); err != nil {
-		return nil, mapSpoolError(err)
-	}
-	j, ok := d.spool.GetJob(id)
-	if !ok {
-		return nil, webui.ErrNotFound
-	}
-	jv := d.jobToView(j)
-	return &jv, nil
+	return d.runJobAction(id, func() error { return d.spool.RetryNow(ctx, id) })
 }
 
 func (d *Daemon) ResumeManualDuplex(ctx context.Context, id string) (*webui.JobView, error) {
-	if err := d.spool.ResumeManualDuplex(ctx, id); err != nil {
-		return nil, mapSpoolError(err)
-	}
-	j, ok := d.spool.GetJob(id)
-	if !ok {
-		return nil, webui.ErrNotFound
-	}
-	jv := d.jobToView(j)
-	return &jv, nil
+	return d.runJobAction(id, func() error { return d.spool.ResumeManualDuplex(ctx, id) })
 }
 
 func (d *Daemon) ConfirmRetryJob(ctx context.Context, id string) (*webui.JobView, error) {
-	if err := d.spool.ConfirmRetry(ctx, id); err != nil {
-		return nil, mapSpoolError(err)
-	}
-	j, ok := d.spool.GetJob(id)
-	if !ok {
-		return nil, webui.ErrNotFound
-	}
-	jv := d.jobToView(j)
-	return &jv, nil
+	return d.runJobAction(id, func() error { return d.spool.ConfirmRetry(ctx, id) })
 }
 
 // --- webui.DiagnosticsBackend ---
@@ -1886,25 +1885,6 @@ func sanitizeQueueLabel(raw string) string {
 		return ""
 	}
 	return out
-}
-
-func guessFormatFromName(name string) string {
-	switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
-	case ".pwg":
-		return raster.FormatPWGRaster
-	case ".urf":
-		return raster.FormatURF
-	case ".png":
-		return raster.FormatPNG
-	case ".jpg", ".jpeg":
-		return raster.FormatJPEG
-	case ".pdf":
-		return raster.FormatPDF
-	case ".txt", ".log", ".md", ".csv":
-		return raster.FormatTextPlain
-	default:
-		return ""
-	}
 }
 
 func uniquePrinterSlug(base string, store *identity.Store) string {

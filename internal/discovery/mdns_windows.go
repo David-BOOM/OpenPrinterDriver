@@ -75,10 +75,23 @@ func winDNSServiceBrowseCallback(status uintptr, queryCtx uintptr, rec *windows.
 		return 0
 	}
 
+	capLimit := scanPacketCap
+	if capLimit <= 0 {
+		capLimit = MaxScanPackets
+	}
+	collector.mu.Lock()
+	if len(collector.packets) >= capLimit {
+		collector.mu.Unlock()
+		return 0
+	}
+	collector.mu.Unlock()
+
 	pkt := convertWinDNSRecords(rec)
 	if len(pkt.Answers) > 0 {
 		collector.mu.Lock()
-		collector.packets = append(collector.packets, pkt)
+		if len(collector.packets) < capLimit {
+			collector.packets = append(collector.packets, pkt)
+		}
 		collector.mu.Unlock()
 	}
 	return 0

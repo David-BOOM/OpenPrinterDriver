@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"io"
 	"strings"
+	"time"
 )
 
 // PCLmDefaultStripHeight is the standard Mopria PCLm strip height (power of 2 >= 16).
@@ -59,6 +61,13 @@ func normalizeStripHeight(h int) int {
 // or /FlateDecode (default lossless). Objects are emitted in streamable page-strip
 // order before /Pages, /Catalog, xref, and trailer.
 func EncodePCLm(w io.Writer, pages []PageCanvas, opts JobOptions) error {
+	return encodePCLmCtx(context.Background(), w, pages, opts, 0)
+}
+
+func encodePCLmCtx(ctx context.Context, w io.Writer, pages []PageCanvas, opts JobOptions, pageTimeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(pages) == 0 {
 		return fmt.Errorf("%w: no pages to encode", ErrCorruptStream)
 	}
@@ -90,141 +99,157 @@ func EncodePCLm(w io.Writer, pages []PageCanvas, opts JobOptions) error {
 	var compBuf bytes.Buffer
 
 	for _, page := range pages {
-		if page.Image == nil {
-			return fmt.Errorf("%w: nil page image", ErrCorruptStream)
-		}
-		b := page.Image.Bounds()
-		width, height := b.Dx(), b.Dy()
-		dpi := effectiveDPI(page.DPI, opts.TargetDPI)
-		if err := ValidateDimensions(width, height, dpi); err != nil {
-			return err
-		}
-
-		var grayImg *image.Gray
-		if opts.ColorMode == ColorModeBiLevel {
-			grayImg = ToBiLevel(page.Image, opts.DitherMode)
-		} else if opts.ColorMode == ColorModeGrayscale {
-			grayImg = ToGrayscale(page.Image)
-		}
-
-		type stripRef struct {
-			name   string
-			objID  int
-			yPDF   int
-			stripH int
-		}
-		numStrips := (height + stripHeight - 1) / stripHeight
-		strips := make([]stripRef, 0, numStrips)
-
-		for yStart := 0; yStart < height; yStart += stripHeight {
-			sh := stripHeight
-			if yStart+sh > height {
-				sh = height - yStart
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if page.Image == nil {
+				return fmt.Errorf("%w: nil page image", ErrCorruptStream)
+			}
+			b := page.Image.Bounds()
+			width, height := b.Dx(), b.Dy()
+			dpi := effectiveDPI(page.DPI, opts.TargetDPI)
+			if err := ValidateDimensions(width, height, dpi); err != nil {
+				return err
 			}
 
-			compBuf.Reset()
-			var filterName, colorSpaceName string
+			var grayImg *image.Gray
+			var convErr error
+			if opts.ColorMode == ColorModeBiLevel {
+				grayImg, convErr = toBiLevelCtx(pctx, page.Image, opts.DitherMode)
+				if convErr != nil {
+					return convErr
+				}
+			} else if opts.ColorMode == ColorModeGrayscale {
+				grayImg, convErr = toGrayscaleCtx(pctx, page.Image)
+				if convErr != nil {
+					return convErr
+				}
+			}
 
-			if isGray {
-				colorSpaceName = "/DeviceGray"
-				filterName = "/FlateDecode"
-				rawBuf.Reset()
-				rawBuf.Grow(width * sh)
-				for row := 0; row < sh; row++ {
-					y := yStart + row
-					rawBuf.Write(grayImg.Pix[y*grayImg.Stride : y*grayImg.Stride+width])
-				}
-				if err := zlibCompress(&compBuf, rawBuf.Bytes()); err != nil {
+			type stripRef struct {
+				name   string
+				objID  int
+				yPDF   int
+				stripH int
+			}
+			numStrips := (height + stripHeight - 1) / stripHeight
+			strips := make([]stripRef, 0, numStrips)
+
+			for yStart := 0; yStart < height; yStart += stripHeight {
+				if err := pctx.Err(); err != nil {
 					return err
 				}
-			} else if opts.PCLmUseJPEG {
-				colorSpaceName = "/DeviceRGB"
-				filterName = "/DCTDecode"
-				stripImg := compositeStripToRGBA(page.Image, yStart, sh)
-				if err := jpeg.Encode(&compBuf, stripImg, &jpeg.Options{Quality: 88}); err != nil {
-					return err
+				sh := stripHeight
+				if yStart+sh > height {
+					sh = height - yStart
 				}
-			} else {
-				colorSpaceName = "/DeviceRGB"
-				filterName = "/FlateDecode"
-				rawBuf.Reset()
-				rawBuf.Grow(width * sh * 3)
-				for row := 0; row < sh; row++ {
-					y := yStart + row
-					sRow := page.Image.Pix[y*page.Image.Stride:]
-					for x := 0; x < width; x++ {
-						si := x * 4
-						r, g, bl := compositeOverWhite(sRow[si], sRow[si+1], sRow[si+2], sRow[si+3])
-						rawBuf.WriteByte(r)
-						rawBuf.WriteByte(g)
-						rawBuf.WriteByte(bl)
+
+				compBuf.Reset()
+				var filterName, colorSpaceName string
+
+				if isGray {
+					colorSpaceName = "/DeviceGray"
+					filterName = "/FlateDecode"
+					rawBuf.Reset()
+					rawBuf.Grow(width * sh)
+					for row := 0; row < sh; row++ {
+						y := yStart + row
+						rawBuf.Write(grayImg.Pix[y*grayImg.Stride : y*grayImg.Stride+width])
+					}
+					if err := zlibCompress(&compBuf, rawBuf.Bytes()); err != nil {
+						return err
+					}
+				} else if opts.PCLmUseJPEG {
+					colorSpaceName = "/DeviceRGB"
+					filterName = "/DCTDecode"
+					stripImg := compositeStripToRGBA(page.Image, yStart, sh)
+					if err := jpeg.Encode(&compBuf, stripImg, &jpeg.Options{Quality: 88}); err != nil {
+						return err
+					}
+				} else {
+					colorSpaceName = "/DeviceRGB"
+					filterName = "/FlateDecode"
+					rawBuf.Reset()
+					rawBuf.Grow(width * sh * 3)
+					for row := 0; row < sh; row++ {
+						y := yStart + row
+						sRow := page.Image.Pix[y*page.Image.Stride:]
+						for x := 0; x < width; x++ {
+							si := x * 4
+							r, g, bl := compositeOverWhite(sRow[si], sRow[si+1], sRow[si+2], sRow[si+3])
+							rawBuf.WriteByte(r)
+							rawBuf.WriteByte(g)
+							rawBuf.WriteByte(bl)
+						}
+					}
+					if err := zlibCompress(&compBuf, rawBuf.Bytes()); err != nil {
+						return err
 					}
 				}
-				if err := zlibCompress(&compBuf, rawBuf.Bytes()); err != nil {
+
+				imgObjID := allocObj()
+				offsets[imgObjID] = cw.n
+				streamBytes := compBuf.Bytes()
+				header := fmt.Sprintf(
+					"%d 0 obj\n<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 /Filter %s /Length %d >>\nstream\n",
+					imgObjID, width, sh, colorSpaceName, filterName, len(streamBytes),
+				)
+				if _, err := cw.WriteString(header); err != nil {
 					return err
 				}
+				if _, err := cw.Write(streamBytes); err != nil {
+					return err
+				}
+				if _, err := cw.WriteString("\nendstream\nendobj\n"); err != nil {
+					return err
+				}
+
+				strips = append(strips, stripRef{
+					name:   fmt.Sprintf("/Image%d", len(strips)),
+					objID:  imgObjID,
+					yPDF:   height - yStart - sh,
+					stripH: sh,
+				})
 			}
 
-			imgObjID := allocObj()
-			offsets[imgObjID] = cw.n
-			streamBytes := compBuf.Bytes()
-			header := fmt.Sprintf(
-				"%d 0 obj\n<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace %s /BitsPerComponent 8 /Filter %s /Length %d >>\nstream\n",
-				imgObjID, width, sh, colorSpaceName, filterName, len(streamBytes),
-			)
-			if _, err := cw.WriteString(header); err != nil {
+			// Build page content stream mapping pixels to PDF points via 72/DPI scale.
+			scale := 72.0 / float64(dpi)
+			var content strings.Builder
+			fmt.Fprintf(&content, "q %.6f 0 0 %.6f 0 0 cm\n", scale, scale)
+			for _, s := range strips {
+				fmt.Fprintf(&content, "q %d 0 0 %d 0 %d cm %s Do Q\n", width, s.stripH, s.yPDF, s.name)
+			}
+			content.WriteString("Q\n")
+			contentStr := content.String()
+
+			contentObjID := allocObj()
+			offsets[contentObjID] = cw.n
+			if _, err := fmt.Fprintf(cw, "%d 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", contentObjID, len(contentStr), contentStr); err != nil {
 				return err
 			}
-			if _, err := cw.Write(streamBytes); err != nil {
+
+			// Emit /Page object.
+			pageObjID := allocObj()
+			pageObjIDs = append(pageObjIDs, pageObjID)
+			offsets[pageObjID] = cw.n
+
+			var xobjDict strings.Builder
+			xobjDict.WriteString("<< ")
+			for _, s := range strips {
+				fmt.Fprintf(&xobjDict, "%s %d 0 R ", s.name, s.objID)
+			}
+			xobjDict.WriteString(">>")
+
+			wPt := float64(width) * 72.0 / float64(dpi)
+			hPt := float64(height) * 72.0 / float64(dpi)
+			if _, err := fmt.Fprintf(
+				cw,
+				"%d 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject %s >> /Contents %d 0 R >>\nendobj\n",
+				pageObjID, wPt, hPt, xobjDict.String(), contentObjID,
+			); err != nil {
 				return err
 			}
-			if _, err := cw.WriteString("\nendstream\nendobj\n"); err != nil {
-				return err
-			}
-
-			strips = append(strips, stripRef{
-				name:   fmt.Sprintf("/Image%d", len(strips)),
-				objID:  imgObjID,
-				yPDF:   height - yStart - sh,
-				stripH: sh,
-			})
-		}
-
-		// Build page content stream mapping pixels to PDF points via 72/DPI scale.
-		scale := 72.0 / float64(dpi)
-		var content strings.Builder
-		fmt.Fprintf(&content, "q %.6f 0 0 %.6f 0 0 cm\n", scale, scale)
-		for _, s := range strips {
-			fmt.Fprintf(&content, "q %d 0 0 %d 0 %d cm %s Do Q\n", width, s.stripH, s.yPDF, s.name)
-		}
-		content.WriteString("Q\n")
-		contentStr := content.String()
-
-		contentObjID := allocObj()
-		offsets[contentObjID] = cw.n
-		if _, err := fmt.Fprintf(cw, "%d 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", contentObjID, len(contentStr), contentStr); err != nil {
-			return err
-		}
-
-		// Emit /Page object.
-		pageObjID := allocObj()
-		pageObjIDs = append(pageObjIDs, pageObjID)
-		offsets[pageObjID] = cw.n
-
-		var xobjDict strings.Builder
-		xobjDict.WriteString("<< ")
-		for _, s := range strips {
-			fmt.Fprintf(&xobjDict, "%s %d 0 R ", s.name, s.objID)
-		}
-		xobjDict.WriteString(">>")
-
-		wPt := float64(width) * 72.0 / float64(dpi)
-		hPt := float64(height) * 72.0 / float64(dpi)
-		if _, err := fmt.Fprintf(
-			cw,
-			"%d 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject %s >> /Contents %d 0 R >>\nendobj\n",
-			pageObjID, wPt, hPt, xobjDict.String(), contentObjID,
-		); err != nil {
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 	}

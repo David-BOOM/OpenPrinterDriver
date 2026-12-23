@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ const (
 	maxTrailingFieldsFileBuffer = 16 << 20
 	maxMultipartOverhead        = 1 << 20
 	maxFormFieldBytes           = 4096
+	maxMultipartParts           = 32
 )
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -568,7 +570,13 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		bufferedFile []byte
 		submittedJob *JobView
 	)
+	// Guarantee buffered document bytes are zeroized on every exit path,
+	// including early validation or multipart parsing errors (DiD #8).
+	defer func() {
+		security.Zeroize(bufferedFile)
+	}()
 
+	partCount := 0
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -584,6 +592,15 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 				"Upload interrupted or malformed.",
 				"Could not read the next form field from the upload.",
 				"Retry uploading your file."))
+			return
+		}
+		partCount++
+		if partCount > maxMultipartParts {
+			_ = part.Close()
+			writeAPIError(w, NewAPIError(http.StatusBadRequest, "too_many_parts",
+				"The print upload contained too many form fields.",
+				fmt.Sprintf("At most %d multipart parts are allowed per upload.", maxMultipartParts),
+				"Submit only the file and standard print option fields."))
 			return
 		}
 
@@ -636,6 +653,7 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 			buf, rerr := io.ReadAll(io.LimitReader(part, maxTrailingFieldsFileBuffer+1))
 			_ = part.Close()
 			if rerr != nil {
+				security.Zeroize(buf)
 				var maxErr *http.MaxBytesError
 				if errors.As(rerr, &maxErr) {
 					writeAPIError(w, uploadTooLargeError())
@@ -648,6 +666,7 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if int64(len(buf)) > maxTrailingFieldsFileBuffer {
+				security.Zeroize(buf)
 				writeAPIError(w, NewAPIError(http.StatusBadRequest, "field_order_required",
 					"Large uploads must include print options before the file field.",
 					"Uploads over 16 MiB are streamed directly into the encrypted spool without buffering.",
@@ -714,71 +733,29 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": clean})
 }
 
-func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
-	id, apiErr := extractJobID(r)
-	if apiErr != nil {
-		writeAPIError(w, apiErr)
-		return
+func (s *Server) handleJobAction(
+	action func(context.Context, string) (*JobView, error),
+	statusCode int,
+	toastTitle, toastFmt string,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, apiErr := extractJobID(r)
+		if apiErr != nil {
+			writeAPIError(w, apiErr)
+			return
+		}
+		job, err := action(r.Context(), id)
+		if err != nil {
+			writeAPIError(w, mapBackendError(err))
+			return
+		}
+		clean := sanitizeJobView(*job)
+		s.events.Publish(Event{Type: EventJob, Timestamp: time.Now().UTC(), Data: clean})
+		if toastTitle != "" {
+			s.events.PublishToast("info", toastTitle, fmt.Sprintf(toastFmt, clean.DocumentName))
+		}
+		writeJSON(w, statusCode, map[string]any{"job": clean})
 	}
-	job, err := s.backend.CancelJob(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, mapBackendError(err))
-		return
-	}
-	clean := sanitizeJobView(*job)
-	s.events.Publish(Event{Type: EventJob, Timestamp: time.Now().UTC(), Data: clean})
-	s.events.PublishToast("info", "Job canceled", fmt.Sprintf("Canceled %s and cryptographically erased spool data.", clean.DocumentName))
-	writeJSON(w, http.StatusOK, map[string]any{"job": clean})
-}
-
-func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
-	id, apiErr := extractJobID(r)
-	if apiErr != nil {
-		writeAPIError(w, apiErr)
-		return
-	}
-	job, err := s.backend.RetryJob(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, mapBackendError(err))
-		return
-	}
-	clean := sanitizeJobView(*job)
-	s.events.Publish(Event{Type: EventJob, Timestamp: time.Now().UTC(), Data: clean})
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": clean})
-}
-
-func (s *Server) handleResumeManualDuplex(w http.ResponseWriter, r *http.Request) {
-	id, apiErr := extractJobID(r)
-	if apiErr != nil {
-		writeAPIError(w, apiErr)
-		return
-	}
-	job, err := s.backend.ResumeManualDuplex(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, mapBackendError(err))
-		return
-	}
-	clean := sanitizeJobView(*job)
-	s.events.Publish(Event{Type: EventJob, Timestamp: time.Now().UTC(), Data: clean})
-	s.events.PublishToast("info", "Manual duplex Pass 2 started", fmt.Sprintf("Printing even pages for %s.", clean.DocumentName))
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": clean})
-}
-
-func (s *Server) handleConfirmRetryJob(w http.ResponseWriter, r *http.Request) {
-	id, apiErr := extractJobID(r)
-	if apiErr != nil {
-		writeAPIError(w, apiErr)
-		return
-	}
-	job, err := s.backend.ConfirmRetryJob(r.Context(), id)
-	if err != nil {
-		writeAPIError(w, mapBackendError(err))
-		return
-	}
-	clean := sanitizeJobView(*job)
-	s.events.Publish(Event{Type: EventJob, Timestamp: time.Now().UTC(), Data: clean})
-	s.events.PublishToast("info", "Retry confirmed", fmt.Sprintf("Re-sending %s.", clean.DocumentName))
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": clean})
 }
 
 func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {

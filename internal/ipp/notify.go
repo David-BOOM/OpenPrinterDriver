@@ -162,11 +162,16 @@ func (s *SubscriptionStore) GetNotifications(printerSlug string, subIDs []int, m
 
 	var out []Event
 	foundAny := false
+	seen := make(map[int]struct{}, min(len(subIDs), MaxSubscriptionsPerPrinter))
 	for i, id := range subIDs {
 		sub, ok := s.byID[id]
 		if !ok || sub.PrinterSlug != printerSlug {
 			continue
 		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
 		foundAny = true
 		minSeq := 1
 		if i < len(minSeqs) && minSeqs[i] > 0 {

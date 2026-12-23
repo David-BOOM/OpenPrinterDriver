@@ -1,22 +1,30 @@
 package raster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
 	"math"
 	"strings"
+	"time"
 )
 
 // Hard safety limits enforced across all decoders, transforms, and encoders
-// to prevent OOM, integer overflow, or print-bomb attacks.
+// to prevent OOM, integer overflow, or print-bomb attacks (PLAN.md §3 S7).
 const (
-	MaxPageDim           = 15000
-	MaxDPI               = 1200
-	MaxScanlineBytes     = 32 << 20  // 32 MiB per uncompressed scanline
-	MaxPagesPerJob       = 2000
-	MaxTotalDecodedBytes = 512 << 20 // 512 MiB total decoded pixels per job
+	MaxPageDim            = 15000
+	MaxDPI                = 1200
+	MaxScanlineBytes      = 32 << 20  // 32 MiB per uncompressed scanline
+	MaxPagesPerJob        = 1000      // S7 max pages per job
+	MaxCopiesPerJob       = 999       // S7 max copies per job
+	MaxTotalDecodedBytes  = 512 << 20 // 512 MiB total decoded pixels per job
+	DefaultPerPageTimeout = 30 * time.Second
 )
+
+// defaultPerPageTimeout is a package-internal hook defaulting to DefaultPerPageTimeout
+// so unit tests can exercise per-page deadline enforcement without sleeping 30s.
+var defaultPerPageTimeout = DefaultPerPageTimeout
 
 // Canonical MIME document formats handled by internal/raster.
 const (
@@ -42,6 +50,7 @@ var (
 	ErrInvalidPackBits          = errors.New("raster: invalid PackBits stream")
 	ErrInvalidPageRange         = errors.New("raster: invalid page range specification")
 	ErrInvalidNUp               = errors.New("raster: unsupported N-up value")
+	ErrInvalidCopies            = errors.New("raster: copy count out of bounds")
 	ErrPDFRasterizerUnavailable = errors.New("raster: direct PDF rasterizer unavailable in lean build; print via OS IPP queue or build with -tags pdfium")
 )
 
@@ -288,4 +297,21 @@ func effectiveDPI(pageDPI, optDPI int) int {
 		return pageDPI
 	}
 	return 300
+}
+
+// runWithPageTimeout executes fn under parent capped by a per-page timeout.
+// When timeout <= 0, parent is passed directly with zero timer allocation.
+func runWithPageTimeout(parent context.Context, timeout time.Duration, fn func(context.Context) error) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		return fn(parent)
+	}
+	pctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	return fn(pctx)
 }

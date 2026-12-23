@@ -1073,3 +1073,105 @@ func TestSSEStreamDeliveryHeartbeatAndClientCap(t *testing.T) {
 		t.Errorf("expected SSE client count to drop back to 0, got %d", got)
 	}
 }
+
+func TestMultipartUploadPartCapAndEarlyErrorZeroize(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// 1. Exceeding maxMultipartParts (32) MUST be rejected with 400 too_many_parts.
+	var manyBuf bytes.Buffer
+	mw := multipart.NewWriter(&manyBuf)
+	for i := 0; i < maxMultipartParts+1; i++ {
+		_ = mw.WriteField(fmt.Sprintf("f%d", i), "v")
+	}
+	_ = mw.Close()
+
+	rr := doReq(srv, http.MethodPost, "/api/jobs", &manyBuf, map[string]string{
+		"Authorization": "Bearer " + srv.Tokens().Token(),
+		"Content-Type":  mw.FormDataContentType(),
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("DiD #8 regression: >%d multipart parts got %d, want 400 (%s)", maxMultipartParts, rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"too_many_parts"`) {
+		t.Errorf("expected error code too_many_parts, got %s", rr.Body.String())
+	}
+
+	// 2. File-before-fields with trailing invalid option fails cleanly (triggering deferred zeroize).
+	var earlyBuf bytes.Buffer
+	mwEarly := multipart.NewWriter(&earlyBuf)
+	fw, _ := mwEarly.CreateFormFile("file", "secret.txt")
+	_, _ = fw.Write([]byte("TOP-SECRET-BUFFER"))
+	_ = mwEarly.WriteField("printer_id", "hp-smart-tank-670")
+	_ = mwEarly.WriteField("nup", "99") // invalid nup triggers early validation error after buffering
+	_ = mwEarly.Close()
+
+	rrEarly := doReq(srv, http.MethodPost, "/api/jobs", &earlyBuf, map[string]string{
+		"Authorization": "Bearer " + srv.Tokens().Token(),
+		"Content-Type":  mwEarly.FormDataContentType(),
+	})
+	if rrEarly.Code != http.StatusBadRequest {
+		t.Fatalf("file-before-fields invalid nup: got %d, want 400", rrEarly.Code)
+	}
+}
+
+func TestEventHubInProcessSubscribe(t *testing.T) {
+	var lastCount atomic.Int32
+	hub := NewEventHub(2, time.Second, func(n int) {
+		lastCount.Store(int32(n))
+	})
+	defer hub.Close()
+
+	ch1, unsub1 := hub.Subscribe()
+	if hub.ClientCount() != 1 || lastCount.Load() != 1 {
+		t.Fatalf("ClientCount=%d lastCount=%d, want 1", hub.ClientCount(), lastCount.Load())
+	}
+
+	ch2, unsub2 := hub.Subscribe()
+	if hub.ClientCount() != 2 || lastCount.Load() != 2 {
+		t.Fatalf("ClientCount=%d lastCount=%d, want 2", hub.ClientCount(), lastCount.Load())
+	}
+
+	// Over capacity: returns pre-closed channel and safe no-op unsubscribe.
+	ch3, unsub3 := hub.Subscribe()
+	if _, open := <-ch3; open {
+		t.Fatalf("expected 3rd Subscribe over maxClients=2 to return closed channel")
+	}
+	unsub3()
+	if hub.ClientCount() != 2 {
+		t.Fatalf("ClientCount after over-cap unsub = %d, want 2", hub.ClientCount())
+	}
+
+	// Publish delivers typed Event directly to active subscribers.
+	hub.PublishToast("info", "Hello", "In-process event")
+	select {
+	case ev, ok := <-ch1:
+		if !ok || ev.Type != EventToast {
+			t.Fatalf("ch1 received (%+v, ok=%v), want EventToast", ev, ok)
+		}
+		tp, ok := ev.Data.(ToastPayload)
+		if !ok || tp.Title != "Hello" {
+			t.Fatalf("ch1 ToastPayload = %#v", ev.Data)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting on ch1")
+	}
+
+	// Unsubscribe is idempotent and closes channel.
+	unsub1()
+	unsub1()
+	if hub.ClientCount() != 1 || lastCount.Load() != 1 {
+		t.Fatalf("after unsub1: ClientCount=%d lastCount=%d, want 1", hub.ClientCount(), lastCount.Load())
+	}
+	if _, open := <-ch1; open {
+		t.Fatalf("expected ch1 to be closed after unsub1")
+	}
+
+	// Close shuts down remaining subscriber channel and notifies count=0.
+	hub.Close()
+	for range ch2 {
+	}
+	unsub2()
+	if hub.ClientCount() != 0 || lastCount.Load() != 0 {
+		t.Fatalf("after hub.Close: ClientCount=%d lastCount=%d, want 0", hub.ClientCount(), lastCount.Load())
+	}
+}

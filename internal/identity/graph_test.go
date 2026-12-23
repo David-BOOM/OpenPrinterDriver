@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
 )
 
 func boolPtr(b bool) *bool { return &b }
@@ -519,14 +522,14 @@ func TestMergeObservationPreservesStateAndDetectsDHCPChange(t *testing.T) {
 		UpdatedAt: t0,
 	})
 
-	// 1. Same IP, new transport (IPP alongside IPPS) -> endpointAdded=true, ipChanged=false.
+	// 1. Same IP, new IPPS port (IPPS 631 alongside IPPS 443) -> endpointAdded=true, ipChanged=false.
 	rec, ipChanged, epAdded, amb := g.MergeObservation(Observation{
 		Identity: PrinterIdentity{
 			UUID:   "urn:uuid:1C852A4D-B800-1F08-ABCD-308D99FAFAC2",
 			Serial: "CN29K4G123",
 		},
 		Endpoint: Endpoint{
-			Transport:    TransportIPP,
+			Transport:    TransportIPPS,
 			Host:         "192.168.1.42",
 			Port:         631,
 			ResourcePath: "/ipp/print",
@@ -534,7 +537,7 @@ func TestMergeObservationPreservesStateAndDetectsDHCPChange(t *testing.T) {
 		ObservedAt: t0.Add(time.Minute),
 	})
 	if amb || ipChanged || !epAdded {
-		t.Fatalf("same-IP new transport: got (ipChanged=%v, epAdded=%v, amb=%v), want (false, true, false)", ipChanged, epAdded, amb)
+		t.Fatalf("same-IP new IPPS port: got (ipChanged=%v, epAdded=%v, amb=%v), want (false, true, false)", ipChanged, epAdded, amb)
 	}
 	if !rec.Paired || rec.PinnedSPKI != pinned || rec.OSQueueName != "Study HP (OpenPrinterDriver)" || rec.ID != "hp-smart-tank-670-fixed" {
 		t.Fatalf("paired metadata/PinnedSPKI not preserved: %+v", rec)
@@ -592,6 +595,126 @@ func TestMergeObservationPreservesStateAndDetectsDHCPChange(t *testing.T) {
 	})
 	if amb || ipChanged || !epAdded {
 		t.Fatalf("dual-stack IPv6 observation: got (ipChanged=%v, epAdded=%v, amb=%v), want (false, true, false)", ipChanged, epAdded, amb)
+	}
+}
+
+func TestMergeObservationBlocksPlaintextOnPinnedIPPS(t *testing.T) {
+	t0 := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	pinned := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	uuid := "1c852a4d-b800-1f08-abcd-308d99fafac2"
+	g := NewGraph(PrinterRecord{
+		ID:          "pinned-office-hp",
+		DisplayName: "Office IPPS HP",
+		Paired:      true,
+		PinnedSPKI:  pinned,
+		Identity: PrinterIdentity{
+			UUID:         uuid,
+			MACs:         []string{"30:8d:99:fa:fa:c2"},
+			MakeAndModel: "HP Smart Tank 670 series",
+		},
+		Endpoints: []Endpoint{
+			{
+				Transport:    TransportIPPS,
+				Host:         "192.168.1.42",
+				Port:         443,
+				ResourcePath: "ipp/print",
+				LastSeen:     t0,
+				LastSuccess:  t0,
+			},
+		},
+		Capabilities: Capabilities{
+			DocumentFormats: []string{"image/pwg-raster"},
+		},
+		CreatedAt: t0,
+		UpdatedAt: t0,
+	})
+
+	// CSO-01: Spoofed/unauthenticated plaintext endpoints (same IP or attacker IP)
+	// matching via UUID MUST be ignored/rejected on a pinned IPPS record.
+	plaintextAttempts := []Endpoint{
+		{Transport: TransportIPP, Host: "192.168.1.42", Port: 631, ResourcePath: "ipp/print"},
+		{Transport: TransportIPP, Host: "192.168.1.250", Port: 631, ResourcePath: "ipp/print"},
+		{Transport: TransportRAW9100, Host: "192.168.1.250", Port: 9100},
+		{Transport: TransportLPR515, Host: "192.168.1.250", Port: 515, ResourcePath: "AUTO"},
+	}
+	for _, ep := range plaintextAttempts {
+		rec, ipChanged, epAdded, amb := g.MergeObservation(Observation{
+			Identity: PrinterIdentity{
+				UUID:     uuid,
+				Hostname: "evil-spoof.local",
+			},
+			Endpoint: ep,
+			Capabilities: &Capabilities{
+				DocumentFormats: []string{"text/plain"},
+			},
+			ObservedAt: t0.Add(time.Minute),
+		})
+		if amb || ipChanged || epAdded {
+			t.Fatalf("plaintext %s endpoint on pinned IPPS: got (ipChanged=%v, epAdded=%v, amb=%v), want all false",
+				ep.Transport, ipChanged, epAdded, amb)
+		}
+		if rec == nil || rec.PinnedSPKI != pinned {
+			t.Fatalf("pinned record corrupted: %+v", rec)
+		}
+		if len(rec.Endpoints) != 1 || rec.Endpoints[0].Transport != TransportIPPS || rec.Endpoints[0].Host != "192.168.1.42" {
+			t.Fatalf("plaintext endpoint %s leaked onto pinned IPPS record: %+v", ep.Transport, rec.Endpoints)
+		}
+		if len(rec.Capabilities.DocumentFormats) != 1 || rec.Capabilities.DocumentFormats[0] != "image/pwg-raster" {
+			t.Fatalf("spoofed plaintext observation clobbered capabilities: %+v", rec.Capabilities)
+		}
+	}
+
+	// MarkEndpointSuccess must also refuse appending a plaintext endpoint to a pinned record.
+	g.MarkEndpointSuccess("pinned-office-hp", Endpoint{Transport: TransportIPP, Host: "192.168.1.250", Port: 631}, t0.Add(2*time.Minute))
+	afterSuccess, _ := g.Get("pinned-office-hp")
+	if len(afterSuccess.Endpoints) != 1 {
+		t.Fatalf("MarkEndpointSuccess added plaintext endpoint onto pinned record: %+v", afterSuccess.Endpoints)
+	}
+
+	// Legitimate IPPS DHCP relocation MUST still merge cleanly.
+	rec, ipChanged, epAdded, amb := g.MergeObservation(Observation{
+		Identity: PrinterIdentity{UUID: uuid},
+		Endpoint: Endpoint{
+			Transport:    TransportIPPS,
+			Host:         "192.168.1.90",
+			Port:         443,
+			ResourcePath: "ipp/print",
+		},
+		ObservedAt: t0.Add(3 * time.Minute),
+	})
+	if amb || !ipChanged || !epAdded || len(rec.Endpoints) != 2 {
+		t.Fatalf("IPPS DHCP relocation failed: ipChanged=%v epAdded=%v amb=%v eps=%+v", ipChanged, epAdded, amb, rec.Endpoints)
+	}
+
+	// Unpinned record MUST still merge plaintext transports normally.
+	gUnpinned := NewGraph(PrinterRecord{
+		ID:       "legacy-ipp",
+		Paired:   true,
+		Identity: PrinterIdentity{UUID: uuid},
+		Endpoints: []Endpoint{
+			{Transport: TransportIPP, Host: "192.168.1.42", Port: 631, LastSeen: t0},
+		},
+	})
+	unpinnedRec, _, added, amb := gUnpinned.MergeObservation(Observation{
+		Identity: PrinterIdentity{UUID: uuid},
+		Endpoint: Endpoint{Transport: TransportRAW9100, Host: "192.168.1.42", Port: 9100},
+	})
+	if amb || !added || len(unpinnedRec.Endpoints) != 2 {
+		t.Fatalf("unpinned record should allow plaintext transport merge: added=%v eps=%+v", added, unpinnedRec.Endpoints)
+	}
+
+	// Verify exported Capabilities.Clone() performs a true deep copy.
+	origCaps := Capabilities{
+		DocumentFormats:   []string{"image/pwg-raster"},
+		ResolutionsDPI:    []int{300, 600},
+		SupportsCreateJob: boolPtr(true),
+	}
+	clonedCaps := origCaps.Clone()
+	clonedCaps.DocumentFormats[0] = "text/plain"
+	clonedCaps.ResolutionsDPI[0] = 72
+	*clonedCaps.SupportsCreateJob = false
+	if origCaps.DocumentFormats[0] != "image/pwg-raster" || origCaps.ResolutionsDPI[0] != 300 || !*origCaps.SupportsCreateJob {
+		t.Fatalf("Capabilities.Clone() mutated original: %+v", origCaps)
 	}
 }
 
@@ -800,8 +923,8 @@ func TestStoreAtomicJSONRoundTripAndCorruptHandling(t *testing.T) {
 	}
 	for _, tc := range corruptCases {
 		t.Run(tc.name, func(t *testing.T) {
-			cp := filepath.Join(dir, tc.name+".json")
-			if err := os.WriteFile(cp, []byte(tc.data), 0o600); err != nil {
+			cp := filepath.Join(dir, "corrupt", tc.name+".json")
+			if err := security.WritePrivateFileAtomic(cp, []byte(tc.data)); err != nil {
 				t.Fatalf("write corrupt fixture: %v", err)
 			}
 			cs := NewStore(cp)
@@ -822,6 +945,21 @@ func TestStoreAtomicJSONRoundTripAndCorruptHandling(t *testing.T) {
 			}
 		})
 	}
+
+	// DiD #1: Store.Load() MUST reject an insecure-permission printers.json file.
+	t.Run("insecure_permissions_rejected", func(t *testing.T) {
+		insecPath := filepath.Join(dir, "insecure_printers.json")
+		if err := os.WriteFile(insecPath, []byte(`{"schema_version": 1, "printers": []}`), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			_ = os.Chmod(insecPath, 0o644)
+		}
+		is := NewStore(insecPath)
+		if err := is.Load(); !errors.Is(err, security.ErrInsecurePermissions) {
+			t.Fatalf("Load(insecure file) err = %v, want security.ErrInsecurePermissions", err)
+		}
+	})
 }
 
 func TestStoreConcurrentRaceSafety(t *testing.T) {

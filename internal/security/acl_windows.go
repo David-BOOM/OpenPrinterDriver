@@ -139,7 +139,7 @@ func OpenPrivateFile(path string) (*os.File, error) {
 	}
 	h, err := windows.CreateFile(
 		p16,
-		windows.GENERIC_READ,
+		windows.GENERIC_READ|windows.READ_CONTROL,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
@@ -165,7 +165,80 @@ func OpenPrivateFile(path string) (*os.File, error) {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("security: %s is a directory", clean)
 	}
+	if err := verifyPrivateFileDACL(h, clean); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
 	return os.NewFile(uintptr(h), clean), nil
+}
+
+// verifyPrivateFileDACL verifies on the open handle that the file has a present,
+// non-NULL, protected DACL (SE_DACL_PROTECTED) with zero ACCESS_ALLOWED ACEs
+// granting permissions to Everyone (S-1-1-0), Users (S-1-5-32-545), or
+// Authenticated Users (S-1-5-11).
+func verifyPrivateFileDACL(h windows.Handle, path string) error {
+	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("security: GetSecurityInfo(%s): %w", path, err)
+	}
+	defer runtime.KeepAlive(sd)
+
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		return fmt.Errorf("security: sd.Control(%s): %w", path, err)
+	}
+	if ctrl&windows.SE_DACL_PRESENT == 0 {
+		return fmt.Errorf("%w: %s has no DACL", ErrInsecurePermissions, path)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		return fmt.Errorf("%w: %s DACL is not protected", ErrInsecurePermissions, path)
+	}
+
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("security: sd.DACL(%s): %w", path, err)
+	}
+	if dacl == nil {
+		return fmt.Errorf("%w: %s has NULL DACL", ErrInsecurePermissions, path)
+	}
+
+	everyoneSID, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		return fmt.Errorf("security: CreateWellKnownSid(Everyone): %w", err)
+	}
+	usersSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		return fmt.Errorf("security: CreateWellKnownSid(Users): %w", err)
+	}
+	authUsersSID, err := windows.CreateWellKnownSid(windows.WinAuthenticatedUserSid)
+	if err != nil {
+		return fmt.Errorf("security: CreateWellKnownSid(AuthenticatedUsers): %w", err)
+	}
+	forbidden := []struct {
+		name string
+		sid  *windows.SID
+	}{
+		{name: "Everyone", sid: everyoneSID},
+		{name: "Users", sid: usersSID},
+		{name: "AuthenticatedUsers", sid: authUsersSID},
+	}
+
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return fmt.Errorf("security: GetAce(%s, %d): %w", path, i, err)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		for _, f := range forbidden {
+			if windows.EqualSid(aceSID, f.sid) {
+				return fmt.Errorf("%w: %s DACL grants access to %s", ErrInsecurePermissions, path, f.name)
+			}
+		}
+	}
+	return nil
 }
 
 func rejectReparsePointIfExists(path string) error {

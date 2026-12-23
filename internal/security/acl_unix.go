@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,8 +19,9 @@ var (
 	ErrInsecurePermissions = errors.New("security: insecure file or directory permissions")
 )
 
-// EnsurePrivateDir creates path (0700) if absent, rejects symlinks, and enforces
-// strict 0700 permissions regardless of process umask.
+// EnsurePrivateDir creates path (0700) if absent, rejects symlinks, verifies
+// owner UID matches os.Geteuid() (CSO-03), and enforces strict 0700 permissions
+// regardless of process umask.
 func EnsurePrivateDir(path string) error {
 	if path == "" {
 		return errors.New("security: empty directory path")
@@ -33,6 +35,9 @@ func EnsurePrivateDir(path string) error {
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("security: path exists and is not a directory: %s", clean)
+		}
+		if err := verifyOwnerUID(info, clean); err != nil {
+			return err
 		}
 	} else if os.IsNotExist(err) {
 		if parentInfo, pErr := os.Lstat(filepath.Dir(clean)); pErr == nil {
@@ -56,6 +61,9 @@ func EnsurePrivateDir(path string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: %s", ErrReparsePoint, clean)
+	}
+	if err := verifyOwnerUID(info, clean); err != nil {
+		return err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("%w: %s has mode %04o", ErrInsecurePermissions, clean, info.Mode().Perm())
@@ -96,7 +104,8 @@ func CreatePrivateFile(path string) (*os.File, error) {
 }
 
 // OpenPrivateFile opens an existing regular file with O_NOFOLLOW and verifies
-// it is a regular file with zero group/other permission bits (mode & 0077 == 0).
+// it is a regular file owned by os.Geteuid() (CSO-03) with zero group/other
+// permission bits (mode & 0077 == 0).
 func OpenPrivateFile(path string) (*os.File, error) {
 	if path == "" {
 		return nil, errors.New("security: empty file path")
@@ -122,9 +131,35 @@ func OpenPrivateFile(path string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("security: %s is not a regular file", clean)
 	}
+	if err := verifyOwnerUID(info, clean); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 	if info.Mode().Perm()&0o077 != 0 {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: %s has mode %04o", ErrInsecurePermissions, clean, info.Mode().Perm())
 	}
 	return f, nil
+}
+
+func verifyOwnerUID(info os.FileInfo, path string) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Geteuid()) {
+		if ok {
+			return fmt.Errorf("%w: %s owned by uid %d (want %d)", ErrInsecurePermissions, path, st.Uid, os.Geteuid())
+		}
+		return fmt.Errorf("%w: unable to verify owner UID for %s", ErrInsecurePermissions, path)
+	}
+	return nil
+}
+
+func rejectReparsePointIfExists(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s", ErrReparsePoint, path)
+	}
+	return nil
 }

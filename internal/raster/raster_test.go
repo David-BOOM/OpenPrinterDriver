@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Helper: build a synthetic canvas with unique corner/quadrant markers so pixel
@@ -27,7 +28,7 @@ func makeMarkerPage(w, h, dpi int, bg color.NRGBA) PageCanvas {
 	fillRect(img, img.Bounds(), bg)
 	// Distinct colored corner blocks (4x4) for orientation verification:
 	// Top-Left = Red, Top-Right = Green, Bottom-Left = Blue, Bottom-Right = Yellow.
-	s := minInt(4, minInt(w/2, h/2))
+	s := min(4, min(w/2, h/2))
 	if s < 1 {
 		s = 1
 	}
@@ -471,7 +472,7 @@ func verifyPCLmStructure(t *testing.T, pdf []byte, wantCS, wantFilter string, wa
 		}
 		wantPrefix := fmt.Sprintf("%d 0 obj\n", objID)
 		if !bytes.HasPrefix(pdf[off:], []byte(wantPrefix)) {
-			t.Errorf("xref obj %d offset %d does not start with %q (got %q)", objID, off, wantPrefix, string(pdf[off:minInt(len(pdf), off+16)]))
+			t.Errorf("xref obj %d offset %d does not start with %q (got %q)", objID, off, wantPrefix, string(pdf[off:min(len(pdf), off+16)]))
 		}
 	}
 
@@ -564,7 +565,7 @@ func TestPCL5ePJLFramingAndMode2TIFFPackBitsRoundTrip(t *testing.T) {
 	var decodedRows [][]byte
 	for len(decodedRows) < 4 {
 		if !bytes.HasPrefix(cur, []byte("\x1b*b")) {
-			t.Fatalf("expected \\x1b*b row prefix, got %q", cur[:minInt(10, len(cur))])
+			t.Fatalf("expected \\x1b*b row prefix, got %q", cur[:min(10, len(cur))])
 		}
 		cur = cur[3:]
 		wPos := bytes.IndexByte(cur, 'W')
@@ -1052,4 +1053,244 @@ func hasChromaticPixels(img *image.NRGBA) bool {
 		}
 	}
 	return false
+}
+
+// ============================================================================
+// CSO-02 Security Regression Tests & Shared DetectFormat
+// ============================================================================
+
+func TestRenderPlainTextFormFeedOOMBombBlocked(t *testing.T) {
+	if MaxPagesPerJob != 1000 {
+		t.Fatalf("MaxPagesPerJob = %d, want 1000 (PLAN.md S7)", MaxPagesPerJob)
+	}
+
+	// 1. 999 form-feed bytes = 1,000 pages (<= MaxPagesPerJob) at 300 DPI Letter (~33.66 MB/page -> ~33.6 GB!).
+	//    MUST be blocked immediately by cumulative MaxTotalDecodedBytes (512 MiB) without OOM!
+	bomb := strings.Repeat("\f", 999)
+	start := time.Now()
+	_, err := RenderPlainText(strings.NewReader(bomb), JobOptions{
+		TargetDPI: 300,
+		MediaName: "Letter",
+	})
+	if !errors.Is(err, ErrTotalBytesExceeded) {
+		t.Fatalf("RenderPlainText(999 form-feeds @ 300 DPI Letter) err = %v, want ErrTotalBytesExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("RenderPlainText OOM bomb took too long (%v); should reject before allocating canvases", elapsed)
+	}
+
+	// 2. Exceeding MaxPagesPerJob (1000) even at tiny DPI (where memory < 512 MiB) MUST fail with ErrTooManyPages.
+	manyPages := strings.Repeat("\f", MaxPagesPerJob+1)
+	_, err = RenderPlainText(strings.NewReader(manyPages), JobOptions{
+		TargetDPI: 20,
+		MediaName: "4x6",
+	})
+	if !errors.Is(err, ErrTooManyPages) {
+		t.Fatalf("RenderPlainText(>MaxPagesPerJob @ 20 DPI) err = %v, want ErrTooManyPages", err)
+	}
+}
+
+func TestImposeNUpOOMBombBlocked(t *testing.T) {
+	// 1,000 tiny 1x1 input pages (total 4 KB) imposed 2-up onto 300 DPI Letter sheets
+	// would allocate 500 * 33.66 MB = ~16.8 GB without cumulative memory tracking!
+	tiny := makeSolidPage(1, 1, 72, color.NRGBA{255, 255, 255, 255})
+	pages := make([]PageCanvas, MaxPagesPerJob)
+	for i := range pages {
+		pages[i] = tiny
+	}
+
+	start := time.Now()
+	_, err := ImposeNUp(pages, JobOptions{
+		NUp:       2,
+		TargetDPI: 300,
+		MediaName: "Letter",
+	})
+	if !errors.Is(err, ErrTotalBytesExceeded) {
+		t.Fatalf("ImposeNUp(1000x 1x1 -> 300 DPI Letter 2-up) err = %v, want ErrTotalBytesExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("ImposeNUp OOM bomb took too long (%v); should reject before allocating sheets", elapsed)
+	}
+
+	// End-to-end via Process with 100 1x1 PWG pages -> 50 Letter sheets @ 300 DPI (~1.68 GB) MUST also be blocked.
+	var pwgBuf bytes.Buffer
+	if err := EncodePWG(&pwgBuf, pages[:100], JobOptions{ColorMode: ColorModeGrayscale, TargetDPI: 72}); err != nil {
+		t.Fatalf("EncodePWG seed: %v", err)
+	}
+	var out bytes.Buffer
+	_, err = Process(context.Background(), bytes.NewReader(pwgBuf.Bytes()), FormatPWGRaster, JobOptions{
+		NUp:          2,
+		TargetDPI:    300,
+		MediaName:    "Letter",
+		OutputFormat: FormatPWGRaster,
+	}, &out)
+	if !errors.Is(err, ErrTotalBytesExceeded) {
+		t.Fatalf("Process N-up OOM bomb err = %v, want ErrTotalBytesExceeded", err)
+	}
+}
+
+func TestUnrollCopiesIntOverflowBlocked(t *testing.T) {
+	twoPages := []PageCanvas{
+		makeSolidPage(4, 4, 72, color.NRGBA{255, 255, 255, 255}),
+		makeSolidPage(4, 4, 72, color.NRGBA{255, 255, 255, 255}),
+	}
+
+	// Signed int overflow vectors (math.MaxInt/2 + 1 with 2 pages wraps negative without guard!)
+	// plus out-of-range copy counts (<1 or >999).
+	badCopies := []int{
+		math.MinInt,
+		-1,
+		0,
+		MaxCopiesPerJob + 1,
+		math.MaxInt/2 + 1,
+		math.MaxInt,
+	}
+	for _, cp := range badCopies {
+		if _, err := unrollCopies(twoPages, cp, true, false); !errors.Is(err, ErrInvalidCopies) {
+			t.Errorf("unrollCopies(2 pages, copies=%d) err = %v, want ErrInvalidCopies", cp, err)
+		}
+	}
+
+	// Valid copy count (<=999) whose product exceeds MaxPagesPerJob (3 * 400 = 1200 > 1000) MUST return ErrTooManyPages.
+	threePages := append(append([]PageCanvas(nil), twoPages...), twoPages[0])
+	if _, err := unrollCopies(threePages, 400, true, false); !errors.Is(err, ErrTooManyPages) {
+		t.Errorf("unrollCopies(3 pages, 400 copies) err = %v, want ErrTooManyPages", err)
+	}
+
+	// Process MUST reject negative and >999 copies (including overflow vector) before decode/unroll.
+	for _, cp := range []int{-5, MaxCopiesPerJob + 1, math.MaxInt/2 + 1, math.MaxInt} {
+		var out bytes.Buffer
+		_, err := Process(context.Background(), strings.NewReader("hello"), FormatTextPlain, JobOptions{
+			Copies:       cp,
+			TargetDPI:    72,
+			OutputFormat: FormatPWGRaster,
+		}, &out)
+		if !errors.Is(err, ErrInvalidCopies) {
+			t.Errorf("Process(copies=%d) err = %v, want ErrInvalidCopies", cp, err)
+		}
+	}
+}
+
+type cancelAfterNReadsReader struct {
+	r      io.Reader
+	cancel context.CancelFunc
+	reads  int
+	limit  int
+}
+
+func (c *cancelAfterNReadsReader) Read(p []byte) (int, error) {
+	c.reads++
+	if c.reads >= c.limit {
+		c.cancel()
+	}
+	return c.r.Read(p)
+}
+
+func TestProcessRespectsContextCancel(t *testing.T) {
+	// Build a multi-page PWG stream so decode, impose, color/dither, and encode loops iterate.
+	pages := make([]PageCanvas, 4)
+	for i := range pages {
+		pages[i] = makeMarkerPage(128, 128, 72, color.NRGBA{200, 150, 100, 255})
+	}
+	var seedPWG bytes.Buffer
+	if err := EncodePWG(&seedPWG, pages, JobOptions{ColorMode: ColorModeColor, TargetDPI: 72}); err != nil {
+		t.Fatalf("seed EncodePWG: %v", err)
+	}
+
+	// 1. Pre-cancelled context MUST fail immediately with context.Canceled.
+	ctxCancelled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := Process(ctxCancelled, bytes.NewReader(seedPWG.Bytes()), FormatPWGRaster, JobOptions{
+		ColorMode:    ColorModeBiLevel,
+		OutputFormat: FormatPWGRaster,
+	}, &bytes.Buffer{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Process(pre-cancelled) err = %v, want context.Canceled", err)
+	}
+
+	// 2. Context cancelled mid-decode MUST stop and return context.Canceled.
+	ctxMid, cancelMid := context.WithCancel(context.Background())
+	defer cancelMid()
+	slowR := &cancelAfterNReadsReader{r: bytes.NewReader(seedPWG.Bytes()), cancel: cancelMid, limit: 1}
+	if _, err := Process(ctxMid, slowR, FormatPWGRaster, JobOptions{
+		ColorMode:    ColorModeBiLevel,
+		OutputFormat: FormatPWGRaster,
+	}, &bytes.Buffer{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Process(mid-decode cancel) err = %v, want context.Canceled", err)
+	}
+
+	// 3. Direct internal decode/impose/dither/encode loops MUST honor cancelled contexts.
+	if _, err := decodePWGCtx(ctxCancelled, bytes.NewReader(seedPWG.Bytes()), 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("decodePWGCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if _, err := imposeNUpCtx(ctxCancelled, pages, JobOptions{NUp: 2, TargetDPI: 72}, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("imposeNUpCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if _, err := toBiLevelCtx(ctxCancelled, pages[0].Image, DitherFloydSteinberg); !errors.Is(err, context.Canceled) {
+		t.Errorf("toBiLevelCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if err := encodePWGCtx(ctxCancelled, &bytes.Buffer{}, pages, JobOptions{ColorMode: ColorModeColor}, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("encodePWGCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if err := encodeURFCtx(ctxCancelled, &bytes.Buffer{}, pages, JobOptions{ColorMode: ColorModeColor}, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("encodeURFCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if err := encodePCLmCtx(ctxCancelled, &bytes.Buffer{}, pages, JobOptions{ColorMode: ColorModeColor}, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("encodePCLmCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if err := encodePCL5eCtx(ctxCancelled, &bytes.Buffer{}, pages, JobOptions{TargetDPI: 300}, 0); !errors.Is(err, context.Canceled) {
+		t.Errorf("encodePCL5eCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+
+	// 4. Per-page timeout cap inside Process (DefaultPerPageTimeout = 30s).
+	if DefaultPerPageTimeout != 30*time.Second {
+		t.Fatalf("DefaultPerPageTimeout = %v, want 30s", DefaultPerPageTimeout)
+	}
+	origTimeout := defaultPerPageTimeout
+	defaultPerPageTimeout = 1 * time.Nanosecond
+	defer func() { defaultPerPageTimeout = origTimeout }()
+
+	largePage := makeMarkerPage(256, 256, 72, color.NRGBA{120, 130, 140, 255})
+	var largePWG bytes.Buffer
+	if err := EncodePWG(&largePWG, []PageCanvas{largePage}, JobOptions{ColorMode: ColorModeColor, TargetDPI: 72}); err != nil {
+		t.Fatalf("EncodePWG large: %v", err)
+	}
+	if _, err := Process(context.Background(), bytes.NewReader(largePWG.Bytes()), FormatPWGRaster, JobOptions{
+		ColorMode:    ColorModeBiLevel,
+		DitherMode:   DitherFloydSteinberg,
+		OutputFormat: FormatPWGRaster,
+	}, &bytes.Buffer{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Process(1ns per-page timeout) err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestDetectFormat(t *testing.T) {
+	cases := []struct {
+		name     string
+		filename string
+		peek     []byte
+		want     string
+	}{
+		{"pwg_magic", "doc.bin", []byte("RaS2\x00\x00"), FormatPWGRaster},
+		{"urf_magic", "doc.bin", []byte("UNIRAST\x00\x00\x00\x00\x01"), FormatURF},
+		{"png_magic_beats_txt_ext", "spoofed.txt", []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0}, FormatPNG},
+		{"jpeg_magic", "photo", []byte{0xFF, 0xD8, 0xFF, 0xE0}, FormatJPEG},
+		{"pdf_magic", "file.txt", []byte("%PDF-1.7\n"), FormatPDF},
+		{"ext_pwg", "page.PWG", nil, FormatPWGRaster},
+		{"ext_urf", "page.urf", nil, FormatURF},
+		{"ext_png", "photo.png", nil, FormatPNG},
+		{"ext_jpg", "photo.JPG", nil, FormatJPEG},
+		{"ext_jpeg", "photo.jpeg", nil, FormatJPEG},
+		{"ext_pdf", "doc.pdf", nil, FormatPDF},
+		{"ext_txt", "notes.txt", nil, FormatTextPlain},
+		{"ext_log", "daemon.log", nil, FormatTextPlain},
+		{"ext_md", "README.md", nil, FormatTextPlain},
+		{"ext_csv", "table.csv", nil, FormatTextPlain},
+		{"unknown", "archive.zip", []byte("PK\x03\x04"), ""},
+		{"empty", "", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := DetectFormat(tc.filename, tc.peek); got != tc.want {
+			t.Errorf("DetectFormat(%s: %q, %x) = %q, want %q", tc.name, tc.filename, tc.peek, got, tc.want)
+		}
+	}
 }

@@ -3,6 +3,7 @@ package raster
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -11,7 +12,9 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -24,6 +27,13 @@ const (
 // text/plain, and application/pdf (via RenderPDFHook). Empty or octet-stream
 // formats are sniffed from leading magic bytes.
 func DecodeInput(r io.Reader, format string, opts JobOptions) ([]PageCanvas, error) {
+	return decodeInputCtx(context.Background(), r, format, opts, 0)
+}
+
+func decodeInputCtx(ctx context.Context, r io.Reader, format string, opts JobOptions, pageTimeout time.Duration) ([]PageCanvas, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	br := bufio.NewReaderSize(r, 32*1024)
 	mime := normalizeMIME(format)
 	if mime == "" || mime == "application/octet-stream" {
@@ -37,20 +47,53 @@ func DecodeInput(r io.Reader, format string, opts JobOptions) ([]PageCanvas, err
 
 	switch mime {
 	case FormatPWGRaster:
-		return DecodePWG(br)
+		return decodePWGCtx(ctx, br, pageTimeout)
 	case FormatURF:
-		return DecodeURF(br)
+		return decodeURFCtx(ctx, br, pageTimeout)
 	case FormatPNG:
-		return decodePNG(br, dpi, opts.MediaName)
+		var pages []PageCanvas
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if err := pctx.Err(); err != nil {
+				return err
+			}
+			var decErr error
+			pages, decErr = decodePNG(br, dpi, opts.MediaName)
+			if decErr != nil {
+				return decErr
+			}
+			return pctx.Err()
+		})
+		return pages, err
 	case FormatJPEG:
-		return decodeJPEG(br, dpi, opts.MediaName)
+		var pages []PageCanvas
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if err := pctx.Err(); err != nil {
+				return err
+			}
+			var decErr error
+			pages, decErr = decodeJPEG(br, dpi, opts.MediaName)
+			if decErr != nil {
+				return decErr
+			}
+			return pctx.Err()
+		})
+		return pages, err
 	case FormatTextPlain:
-		return RenderPlainText(br, opts)
+		return renderPlainTextCtx(ctx, br, opts, pageTimeout)
 	case FormatPDF:
 		if RenderPDFHook == nil {
 			return nil, ErrPDFRasterizerUnavailable
 		}
-		return RenderPDFHook(br, opts)
+		var pages []PageCanvas
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if err := pctx.Err(); err != nil {
+				return err
+			}
+			var decErr error
+			pages, decErr = RenderPDFHook(br, opts)
+			return decErr
+		})
+		return pages, err
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrInvalidFormat, format)
 	}
@@ -83,22 +126,46 @@ func normalizeMIME(s string) string {
 	}
 }
 
+// DetectFormat identifies a canonical print document MIME type from leading
+// magic bytes in peek (authoritative) with fallback to filename extension.
+// Returns "" if neither magic bytes nor extension match a supported format.
+func DetectFormat(filename string, peek []byte) string {
+	switch {
+	case len(peek) >= 4 && string(peek[:4]) == PWGSyncWord:
+		return FormatPWGRaster
+	case len(peek) >= 8 && string(peek[:8]) == URFMagic:
+		return FormatURF
+	case len(peek) >= 8 && bytes.Equal(peek[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}):
+		return FormatPNG
+	case len(peek) >= 3 && peek[0] == 0xFF && peek[1] == 0xD8 && peek[2] == 0xFF:
+		return FormatJPEG
+	case len(peek) >= 5 && string(peek[:5]) == "%PDF-":
+		return FormatPDF
+	}
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(filename))) {
+	case ".pwg":
+		return FormatPWGRaster
+	case ".urf":
+		return FormatURF
+	case ".png":
+		return FormatPNG
+	case ".jpg", ".jpeg":
+		return FormatJPEG
+	case ".pdf":
+		return FormatPDF
+	case ".txt", ".log", ".md", ".csv":
+		return FormatTextPlain
+	default:
+		return ""
+	}
+}
+
 func sniffFormat(br *bufio.Reader) string {
 	head, _ := br.Peek(16)
-	switch {
-	case len(head) >= 4 && string(head[:4]) == PWGSyncWord:
-		return FormatPWGRaster
-	case len(head) >= 8 && string(head[:8]) == URFMagic:
-		return FormatURF
-	case len(head) >= 8 && bytes.Equal(head[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}):
-		return FormatPNG
-	case len(head) >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF:
-		return FormatJPEG
-	case len(head) >= 5 && string(head[:5]) == "%PDF-":
-		return FormatPDF
-	default:
-		return FormatTextPlain
+	if f := DetectFormat("", head); f != "" {
+		return f
 	}
+	return FormatTextPlain
 }
 
 func decodePNG(r io.Reader, dpi int, mediaName string) ([]PageCanvas, error) {
@@ -157,6 +224,13 @@ func imageToNRGBA(src image.Image) *image.NRGBA {
 // RenderPlainText lays out UTF-8 plain text onto paginated PageCanvases using
 // the embedded 8x16 bitmap font with zero OS font dependencies.
 func RenderPlainText(r io.Reader, opts JobOptions) ([]PageCanvas, error) {
+	return renderPlainTextCtx(context.Background(), r, opts, 0)
+}
+
+func renderPlainTextCtx(ctx context.Context, r io.Reader, opts JobOptions, pageTimeout time.Duration) ([]PageCanvas, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	data, err := io.ReadAll(io.LimitReader(r, maxPlainTextBytes+1))
 	if err != nil {
 		return nil, err
@@ -174,6 +248,7 @@ func RenderPlainText(r io.Reader, opts JobOptions) ([]PageCanvas, error) {
 	if err := ValidateDimensions(pageW, pageH, dpi); err != nil {
 		return nil, err
 	}
+	pageBytes := int64(pageW) * int64(pageH) * 4
 
 	scale := int(math.Round(float64(dpi) / 100.0))
 	if scale < 1 {
@@ -183,7 +258,7 @@ func RenderPlainText(r io.Reader, opts JobOptions) ([]PageCanvas, error) {
 	lineH := (fontGlyphH + 2) * scale
 
 	margin := int(math.Round(0.5 * float64(dpi)))
-	minDim := minInt(pageW, pageH)
+	minDim := min(pageW, pageH)
 	if margin > minDim/10 {
 		margin = minDim / 10
 	}
@@ -203,54 +278,100 @@ func RenderPlainText(r io.Reader, opts JobOptions) ([]PageCanvas, error) {
 
 	var pageLines [][]string
 	curPage := make([]string, 0, rowsPerPage)
-	flushPage := func() {
+	checkPageBudget := func(nextCount int) error {
+		if nextCount > MaxPagesPerJob {
+			return fmt.Errorf("%w: text renders to more than %d pages", ErrTooManyPages, MaxPagesPerJob)
+		}
+		if int64(nextCount) > MaxTotalDecodedBytes/pageBytes {
+			return fmt.Errorf("%w: text (%d pages of %dx%d) exceeds %d bytes", ErrTotalBytesExceeded, nextCount, pageW, pageH, MaxTotalDecodedBytes)
+		}
+		return nil
+	}
+	flushPage := func() error {
+		if err := checkPageBudget(len(pageLines) + 1); err != nil {
+			return err
+		}
 		pageLines = append(pageLines, curPage)
 		curPage = make([]string, 0, rowsPerPage)
+		return nil
 	}
 
-	for _, rawLine := range strings.Split(normalized, "\n") {
+	rawLines := strings.Split(normalized, "\n")
+	for lineIdx, rawLine := range rawLines {
+		if lineIdx&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if strings.ContainsRune(rawLine, '\f') {
 			parts := strings.Split(rawLine, "\f")
 			for pi, part := range parts {
 				for _, wrapped := range wrapTextLine(expandTabs(part, 4), cols) {
 					if len(curPage) >= rowsPerPage {
-						flushPage()
+						if err := flushPage(); err != nil {
+							return nil, err
+						}
 					}
 					curPage = append(curPage, wrapped)
 				}
 				if pi < len(parts)-1 {
-					flushPage()
+					if err := flushPage(); err != nil {
+						return nil, err
+					}
 				}
 			}
 			continue
 		}
 		for _, wrapped := range wrapTextLine(expandTabs(rawLine, 4), cols) {
 			if len(curPage) >= rowsPerPage {
-				flushPage()
+				if err := flushPage(); err != nil {
+					return nil, err
+				}
 			}
 			curPage = append(curPage, wrapped)
 		}
 	}
 	if len(curPage) > 0 || len(pageLines) == 0 {
+		if err := checkPageBudget(len(pageLines) + 1); err != nil {
+			return nil, err
+		}
 		pageLines = append(pageLines, curPage)
-	}
-
-	if len(pageLines) > MaxPagesPerJob {
-		return nil, fmt.Errorf("%w: text renders to %d pages", ErrTooManyPages, len(pageLines))
 	}
 
 	textColor := color.NRGBA{R: 0x10, G: 0x10, B: 0x10, A: 0xFF}
 	pages := make([]PageCanvas, 0, len(pageLines))
+	var totalBytes int64
 	for _, lines := range pageLines {
-		img := newWhiteNRGBA(pageW, pageH)
-		for rowIdx, line := range lines {
-			drawText(img, margin, margin+rowIdx*lineH, scale, line, textColor)
+		if totalBytes+pageBytes > MaxTotalDecodedBytes {
+			return nil, fmt.Errorf("%w: cumulative decoded text size exceeds %d bytes", ErrTotalBytesExceeded, MaxTotalDecodedBytes)
 		}
-		pages = append(pages, PageCanvas{
-			Image:     img,
-			DPI:       dpi,
-			MediaName: spec.Name,
+		totalBytes += pageBytes
+
+		var canvas PageCanvas
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if err := pctx.Err(); err != nil {
+				return err
+			}
+			img := newWhiteNRGBA(pageW, pageH)
+			for rowIdx, line := range lines {
+				if rowIdx&31 == 0 {
+					if err := pctx.Err(); err != nil {
+						return err
+					}
+				}
+				drawText(img, margin, margin+rowIdx*lineH, scale, line, textColor)
+			}
+			canvas = PageCanvas{
+				Image:     img,
+				DPI:       dpi,
+				MediaName: spec.Name,
+			}
+			return nil
 		})
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, canvas)
 	}
 	return pages, nil
 }
@@ -332,13 +453,13 @@ func GenerateTestPage(printerName, id string, dpi int, media string, colorMode C
 		scale = 1
 	}
 	margin := int(math.Round(0.25 * float64(dpi)))
-	if maxM := minInt(w, h) / 12; margin > maxM {
+	if maxM := min(w, h) / 12; margin > maxM {
 		margin = maxM
 	}
 	if margin < 4 {
 		margin = 4
 	}
-	borderThick := maxInt(1, scale/2)
+	borderThick := max(1, scale/2)
 
 	black := color.NRGBA{0x11, 0x11, 0x11, 0xFF}
 	midGray := color.NRGBA{0x66, 0x66, 0x66, 0xFF}
@@ -348,20 +469,20 @@ func GenerateTestPage(printerName, id string, dpi int, media string, colorMode C
 	frame := image.Rect(margin, margin, w-margin, h-margin)
 	strokeRect(img, frame, borderThick, midGray)
 
-	crossLen := maxInt(6, margin/2)
+	crossLen := max(6, margin/2)
 	drawCrosshair(img, margin, margin, crossLen, black)
 	drawCrosshair(img, w-margin-1, margin, crossLen, black)
 	drawCrosshair(img, margin, h-margin-1, crossLen, black)
 	drawCrosshair(img, w-margin-1, h-margin-1, crossLen, black)
 
 	// Inner content origin.
-	pad := maxInt(8, margin)
+	pad := max(8, margin)
 	x0 := frame.Min.X + pad
 	y := frame.Min.Y + pad
 	contentW := frame.Dx() - 2*pad
 
 	// 2. Title banner and printer metadata.
-	titleScale := maxInt(1, scale+scale/2)
+	titleScale := max(1, scale+scale/2)
 	bannerH := fontGlyphH*titleScale + pad
 	fillRect(img, image.Rect(x0, y, x0+contentW, y+bannerH), accent)
 	drawText(img, x0+pad/2, y+pad/2, titleScale, "OpenPrinterDriver Test Page", color.NRGBA{0xFF, 0xFF, 0xFF, 0xFF})
@@ -392,9 +513,9 @@ func GenerateTestPage(printerName, id string, dpi int, media string, colorMode C
 		{"W", color.NRGBA{0xFF, 0xFF, 0xFF, 0xFF}},
 	}
 	swatchW := contentW / len(swatches)
-	swatchH := maxInt(24, h/14)
+	swatchH := max(24, h/14)
 	for i, sw := range swatches {
-		r := image.Rect(x0+i*swatchW, y, x0+(i+1)*swatchW-maxInt(2, scale), y+swatchH)
+		r := image.Rect(x0+i*swatchW, y, x0+(i+1)*swatchW-max(2, scale), y+swatchH)
 		fillRect(img, r, sw.col)
 		strokeRect(img, r, borderThick, black)
 		drawText(img, r.Min.X+4, r.Max.Y+4, scale, sw.label, black)
@@ -406,7 +527,7 @@ func GenerateTestPage(printerName, id string, dpi int, media string, colorMode C
 	y += lineH
 	const rampSteps = 16
 	stepW := contentW / rampSteps
-	rampH := maxInt(20, h/18)
+	rampH := max(20, h/18)
 	for i := 0; i < rampSteps; i++ {
 		v := uint8(i * 255 / (rampSteps - 1))
 		r := image.Rect(x0+i*stepW, y, x0+(i+1)*stepW, y+rampH)
@@ -418,7 +539,7 @@ func GenerateTestPage(printerName, id string, dpi int, media string, colorMode C
 	// 5. Resolution hairlines & checkerboard pattern.
 	drawText(img, x0, y, scale, "Resolution Hairlines (1px / 2px / 4px) & Checkerboard:", black)
 	y += lineH
-	patH := maxInt(32, h/10)
+	patH := max(32, h/10)
 	blockW := contentW / 3
 	if blockW > 8 && y+patH < frame.Max.Y-lineH*3 {
 		// Left block: horizontal hairlines (1px, 2px, 4px pitch).
@@ -458,7 +579,7 @@ func GenerateTestPage(printerName, id string, dpi int, media string, colorMode C
 		// Right block: crisp checkerboard patch.
 		cRect := image.Rect(x0+2*blockW, y, x0+contentW, y+patH)
 		strokeRect(img, cRect, borderThick, midGray)
-		sq := maxInt(2, scale*2)
+		sq := max(2, scale*2)
 		for py := cRect.Min.Y + 2; py < cRect.Max.Y-2; py++ {
 			for px := cRect.Min.X + 2; px < cRect.Max.X-2; px++ {
 				if (((px - cRect.Min.X) / sq) + ((py - cRect.Min.Y) / sq))%2 == 0 {

@@ -5,6 +5,7 @@ package spool
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,8 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -368,11 +368,11 @@ func (w *WAL) Compact(activeJobs []*Job) error {
 			sorted = append(sorted, j)
 		}
 	}
-	sort.Slice(sorted, func(i, k int) bool {
-		if !sorted[i].CreatedAt.Equal(sorted[k].CreatedAt) {
-			return sorted[i].CreatedAt.Before(sorted[k].CreatedAt)
+	slices.SortFunc(sorted, func(a, b *Job) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return sorted[i].ID < sorted[k].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 
 	var randBuf [8]byte
@@ -488,7 +488,7 @@ func (w *WAL) Compact(activeJobs []*Job) error {
 		w.file = nil
 	}
 
-	if err := replaceFileAtomic(tmpPath, w.path); err != nil {
+	if err := security.ReplaceFileAtomic(tmpPath, w.path); err != nil {
 		_ = os.Remove(tmpPath)
 		// Best-effort reopen original WAL so future operations don't lose file handle.
 		if rf, reopenErr := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); reopenErr == nil {
@@ -524,30 +524,4 @@ func (w *WAL) Close() error {
 		return syncErr
 	}
 	return closeErr
-}
-
-func replaceFileAtomic(src, dst string) error {
-	err := os.Rename(src, dst)
-	if err == nil {
-		return nil
-	}
-	if runtime.GOOS != "windows" {
-		return err
-	}
-	// Windows Rename fails if dst exists or transiently held by AV/indexer.
-	var lastErr error = err
-	for attempt := 0; attempt < 5; attempt++ {
-		if rmErr := os.Remove(dst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			lastErr = rmErr
-			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
-			continue
-		}
-		if rnErr := os.Rename(src, dst); rnErr == nil {
-			return nil
-		} else {
-			lastErr = rnErr
-			time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
-		}
-	}
-	return lastErr
 }

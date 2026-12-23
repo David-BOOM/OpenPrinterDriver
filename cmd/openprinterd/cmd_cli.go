@@ -610,7 +610,7 @@ func cmdDiagnose(ctx context.Context, args []string, stdout, stderr io.Writer) i
 	}
 
 	var (
-		rep     *osprint.DiagnosticReport
+		rep      *osprint.DiagnosticReport
 		printers []webui.PrinterView
 	)
 	if client, _, ok := probeRunningDaemon(ctx, resolvedDir, ipcAddr); ok {
@@ -657,7 +657,7 @@ func cmdDiagnose(ctx context.Context, args []string, stdout, stderr io.Writer) i
 			return ce.ExitCode
 		}
 		data = append(data, '\n')
-		if wErr := os.WriteFile(cleanPath, data, 0o600); wErr != nil {
+		if wErr := security.WritePrivateFileAtomic(cleanPath, data); wErr != nil {
 			ce := classifyError(wErr)
 			writeCLIError(stderr, asJSON, ce)
 			return ce.ExitCode
@@ -1214,7 +1214,7 @@ func cmdPrint(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	req := webui.SubmitPrintRequest{
 		PrinterID:    slug,
 		DocumentName: filepath.Base(filePath),
-		ContentType:  guessFormatFromName(filePath),
+		ContentType:  raster.DetectFormat(filePath, nil),
 		Size:         info.Size(),
 		Options:      printOpts,
 	}
@@ -1400,6 +1400,18 @@ func sendDirectOneShot(
 	body io.Reader,
 ) (*transport.SendResult, error) {
 	eps := rec.RankedEndpoints()
+	if strings.TrimSpace(rec.PinnedSPKI) != "" {
+		var ippsOnly []identity.Endpoint
+		for _, ep := range eps {
+			if ep.Transport == identity.TransportIPPS {
+				ippsOnly = append(ippsOnly, ep)
+			}
+		}
+		if len(ippsOnly) == 0 {
+			return nil, fmt.Errorf("printer %q has a pinned TLS certificate but no IPPS endpoint (refusing plaintext downgrade)", rec.ID)
+		}
+		eps = ippsOnly
+	}
 	if len(eps) == 0 {
 		return nil, fmt.Errorf("printer %q has no configured network endpoints", rec.ID)
 	}

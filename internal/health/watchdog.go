@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OpenPrinting/goipp"
+
 	"github.com/David-BOOM/OpenPrinterDriver/internal/discovery"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/identity"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/ipp"
@@ -741,9 +743,25 @@ func (w *Watchdog) ProbeNow(ctx context.Context, printerID string) (HealthSnapsh
 	return finalSnap, err
 }
 
-func (w *Watchdog) probeKnownEndpoints(ctx context.Context, rec identity.PrinterRecord) (HealthSnapshot, error, bool) {
+// pinnedSafeEndpoints returns rec's ranked endpoints, restricted to IPPS-only
+// whenever an IPPS TOFU pin exists (CSO-01): a TCP RST / LAN MitM on the IPPS
+// port must never downgrade a pinned printer to plaintext IPP / 9100 / 515.
+func pinnedSafeEndpoints(rec identity.PrinterRecord) []identity.Endpoint {
 	endpoints := rec.RankedEndpoints()
+	if rec.PinnedSPKI == "" {
+		return endpoints
+	}
+	return slices.DeleteFunc(endpoints, func(ep identity.Endpoint) bool {
+		return ep.Transport != identity.TransportIPPS
+	})
+}
+
+func (w *Watchdog) probeKnownEndpoints(ctx context.Context, rec identity.PrinterRecord) (HealthSnapshot, error, bool) {
+	endpoints := pinnedSafeEndpoints(rec)
 	if len(endpoints) == 0 {
+		if rec.PinnedSPKI != "" {
+			return w.Snapshot(rec.ID), errors.New("health: IPPS-pinned printer has no IPPS endpoint (plaintext downgrade refused)"), false
+		}
 		return w.Snapshot(rec.ID), errors.New("health: printer has no known endpoints"), false
 	}
 
@@ -771,7 +789,10 @@ func (w *Watchdog) probeKnownEndpoints(ctx context.Context, rec identity.Printer
 			}
 
 			// Pre-flight UUID verification: reject IP collisions!
-			if rec.Identity.UUID != "" && st.PrinterUUID != "" {
+			// A printer that previously reported printer-uuid and suddenly omits it
+			// fails closed (DiD #9), except explicit legacy IPP/1.1 quirk mode.
+			legacyIPP11 := rec.Quirks.ForceIPP11 && st.IPPVersion == goipp.MakeVersion(1, 1)
+			if rec.Identity.UUID != "" && !(st.PrinterUUID == "" && legacyIPP11) {
 				if identity.NormalizeUUID(rec.Identity.UUID) != identity.NormalizeUUID(st.PrinterUUID) {
 					_ = w.opts.Store.MarkEndpointFailure(rec.ID, ep, w.opts.NowFunc())
 					lastErr = fmt.Errorf("health: printer-uuid mismatch on %s (expected %s, got %s)", ep.URI(), rec.Identity.UUID, st.PrinterUUID)
@@ -1096,6 +1117,11 @@ func (w *Watchdog) handlePassiveHello(ctx context.Context, obs identity.Observat
 	if amb || rec == nil || tier == 0 {
 		return
 	}
+	// CSO-01: an unauthenticated mDNS/WSD hello must never attach a plaintext
+	// endpoint to an IPPS-pinned printer (LAN endpoint hijack / downgrade).
+	if rec.PinnedSPKI != "" && obs.Endpoint.Transport != identity.TransportIPPS {
+		return
+	}
 
 	_, _ = w.opts.Store.RecordObservation(obs)
 
@@ -1270,15 +1296,7 @@ func snapshotChanged(a, b HealthSnapshot) bool {
 	if !slices.Equal(a.WarningReasons, b.WarningReasons) {
 		return true
 	}
-	if len(a.Supplies) != len(b.Supplies) {
-		return true
-	}
-	for i := range a.Supplies {
-		if a.Supplies[i] != b.Supplies[i] {
-			return true
-		}
-	}
-	return false
+	return !slices.Equal(a.Supplies, b.Supplies)
 }
 
 func minDuration(a, b time.Duration) time.Duration {

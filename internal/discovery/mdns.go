@@ -12,10 +12,11 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/David-BOOM/OpenPrinterDriver/internal/identity"
@@ -36,6 +37,9 @@ const (
 	MaxDNSRecords         = 256
 	MaxTXTRecordSize      = 1500
 	MaxTXTValueLen        = 255
+	// MaxScanPackets caps total packets/records processed per active mDNS/WSD scan
+	// to resist LAN UDP floods (DiD #7).
+	MaxScanPackets = 2000
 
 	// Standard DNS resource record types used in DNS-SD.
 	DNSTypeA    uint16 = 1
@@ -54,6 +58,9 @@ var DefaultMDNSServices = []string{
 	"_pdl-datastream._tcp.local.",
 	"_printer._tcp.local.",
 }
+
+// scanPacketCap defaults to MaxScanPackets and may be narrowed in package tests.
+var scanPacketCap = MaxScanPackets
 
 var (
 	ErrDNSPacketTooShort  = errors.New("discovery: DNS packet shorter than 12-byte header")
@@ -601,7 +608,7 @@ func MDNSPacketsToObservations(packets []*DNSPacket, opts MDNSOptions) []identit
 			instances = append(instances, inst)
 		}
 	}
-	sort.Strings(instances)
+	slices.Sort(instances)
 
 	var out []identity.Observation
 	for _, inst := range instances {
@@ -710,72 +717,6 @@ func extractMDNSInstanceLabel(fullName, suffix string) string {
 	return strings.TrimSpace(security.StripControlAndBidi(trimmed, 128))
 }
 
-// MDNSTTLCache caches mDNS observations with explicit application-level TTL expiry
-// (used by passive mDNS and the Windows dnsapi.dll browse supplement).
-type MDNSTTLCache struct {
-	mu      sync.Mutex
-	entries map[string]ttlEntry
-}
-
-type ttlEntry struct {
-	obs       identity.Observation
-	expiresAt time.Time
-}
-
-// NewMDNSTTLCache creates an empty TTL cache.
-func NewMDNSTTLCache() *MDNSTTLCache {
-	return &MDNSTTLCache{entries: make(map[string]ttlEntry)}
-}
-
-// Put stores or refreshes an observation with the given TTL. A zero TTL removes the entry.
-func (c *MDNSTTLCache) Put(key string, obs identity.Observation, ttl time.Duration, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if ttl <= 0 {
-		delete(c.entries, key)
-		return
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	c.entries[key] = ttlEntry{obs: obs, expiresAt: now.Add(ttl)}
-}
-
-// Prune deletes all entries whose TTL has elapsed at now and returns the count removed.
-func (c *MDNSTTLCache) Prune(now time.Time) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	removed := 0
-	for k, e := range c.entries {
-		if !now.Before(e.expiresAt) {
-			delete(c.entries, k)
-			removed++
-		}
-	}
-	return removed
-}
-
-// Snapshot prunes expired entries and returns all live cached observations.
-func (c *MDNSTTLCache) Snapshot(now time.Time) []identity.Observation {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	out := make([]identity.Observation, 0, len(c.entries))
-	for k, e := range c.entries {
-		if !now.Before(e.expiresAt) {
-			delete(c.entries, k)
-			continue
-		}
-		out = append(out, e.obs)
-	}
-	return out
-}
-
 // BrowseMDNS performs an active bounded mDNS/DNS-SD browse on active physical
 // LAN interfaces (supplemented by platform DNS-SD where available).
 func BrowseMDNS(ctx context.Context, opts MDNSOptions) ([]identity.Observation, error) {
@@ -834,53 +775,6 @@ func BrowseMDNS(ctx context.Context, opts MDNSOptions) ([]identity.Observation, 
 	return dedupeObservations(out), nil
 }
 
-// ListenMDNS passively listens for UDP 5353 mDNS printer announcements until ctx is canceled.
-func ListenMDNS(ctx context.Context, opts MDNSOptions, onObs func(identity.Observation)) error {
-	if onObs == nil {
-		return nil
-	}
-	mcastAddr, err := net.ResolveUDPAddr("udp4", MDNSMulticastIPv4)
-	if err != nil {
-		return err
-	}
-	conn, err := net.ListenMulticastUDP("udp4", nil, mcastAddr)
-	if err != nil {
-		return fmt.Errorf("mdns listen multicast: %w", err)
-	}
-	defer conn.Close()
-
-	go func() {
-		<-ctx.Done()
-		_ = conn.SetReadDeadline(time.Now())
-	}()
-
-	buf := make([]byte, MaxDNSPacketSize)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-		n, _, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
-		pkt, err := ParseDNSPacket(buf[:n])
-		if err != nil {
-			continue
-		}
-		obsList := MDNSPacketsToObservations([]*DNSPacket{pkt}, opts)
-		for _, obs := range obsList {
-			onObs(obs)
-		}
-	}
-}
-
 func queryMDNSUDP(ctx context.Context, query []byte) []*DNSPacket {
 	dstAddr, err := net.ResolveUDPAddr("udp4", MDNSMulticastIPv4)
 	if err != nil {
@@ -895,24 +789,32 @@ func queryMDNSUDP(ctx context.Context, query []byte) []*DNSPacket {
 	}
 	defer conn.Close()
 
-	var mcastConn *net.UDPConn
+	conns := []*net.UDPConn{conn}
 	if mc, err := net.ListenMulticastUDP("udp4", nil, dstAddr); err == nil {
-		mcastConn = mc
-		defer mcastConn.Close()
+		defer mc.Close()
+		conns = append(conns, mc)
 	}
 
 	_, _ = conn.WriteToUDP(query, dstAddr)
+	return readBoundedMDNSPackets(ctx, conns...)
+}
 
+func readBoundedMDNSPackets(ctx context.Context, conns ...*net.UDPConn) []*DNSPacket {
+	capLimit := scanPacketCap
+	if capLimit <= 0 {
+		capLimit = MaxScanPackets
+	}
 	var (
-		mu   sync.Mutex
-		pkts []*DNSPacket
-		wg   sync.WaitGroup
+		mu        sync.Mutex
+		pkts      []*DNSPacket
+		readCount atomic.Int32
+		wg        sync.WaitGroup
 	)
 	readLoop := func(c *net.UDPConn) {
 		defer wg.Done()
 		buf := make([]byte, MaxDNSPacketSize)
 		for {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || int(readCount.Load()) >= capLimit {
 				return
 			}
 			deadline := time.Now().Add(200 * time.Millisecond)
@@ -930,6 +832,9 @@ func queryMDNSUDP(ctx context.Context, query []byte) []*DNSPacket {
 				}
 				return
 			}
+			if int(readCount.Add(1)) > capLimit {
+				return
+			}
 			pkt, err := ParseDNSPacket(buf[:n])
 			if err != nil {
 				continue
@@ -938,16 +843,21 @@ func queryMDNSUDP(ctx context.Context, query []byte) []*DNSPacket {
 				continue
 			}
 			mu.Lock()
+			if len(pkts) >= capLimit {
+				mu.Unlock()
+				return
+			}
 			pkts = append(pkts, pkt)
 			mu.Unlock()
 		}
 	}
 
-	wg.Add(1)
-	go readLoop(conn)
-	if mcastConn != nil {
+	for _, c := range conns {
+		if c == nil {
+			continue
+		}
 		wg.Add(1)
-		go readLoop(mcastConn)
+		go readLoop(c)
 	}
 	wg.Wait()
 	return pkts

@@ -585,3 +585,247 @@ func TestSubscriptionStoreCapAndLeaseExpiryGC(t *testing.T) {
 		t.Fatalf("Create after expiry GC failed: %v", err)
 	}
 }
+
+// ============================================================================
+// 4. Security Remediation Regression Tests (CSO-04, CSO-06, CSO-02, DiD #5)
+// ============================================================================
+
+func TestDecodeSanitizesBinaryAsText(t *testing.T) {
+	// Malicious LAN printer returns TagOctetString (goipp.Binary) carrying raw ANSI
+	// escapes, NUL, CRLF, and Unicode BiDi overrides in text-like attributes.
+	ansiPayload := "\x1b[31mFAKE-ERROR\x1b[0m\r\n\x00\u202Eevil.exe\u2066"
+	oversized := strings.Repeat("A", maxSanitizedTextLen+500)
+
+	var wire bytes.Buffer
+	wire.Write([]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07}) // v2.0, StatusOk, id=7
+	wire.WriteByte(byte(goipp.TagOperationGroup))
+	writeRawAttr(&wire, goipp.TagCharset, "attributes-charset", []byte("utf-8"))
+	writeRawAttr(&wire, goipp.TagLanguage, "attributes-natural-language", []byte("en"))
+	wire.WriteByte(byte(goipp.TagPrinterGroup))
+	writeRawAttr(&wire, goipp.TagString, "printer-state-message", []byte(ansiPayload))
+	writeRawAttr(&wire, goipp.TagString, "printer-make-and-model", []byte(oversized))
+	writeRawAttr(&wire, goipp.TagString, "marker-names", []byte("\x1b[2JBlack\u202E"))
+	writeRawAttr(&wire, goipp.TagString, "", []byte("Cyan\x00\r\nInk"))
+	wire.WriteByte(byte(goipp.TagEnd))
+
+	dec, err := DecodeMessageBounded(&wire)
+	if err != nil {
+		t.Fatalf("DecodeMessageBounded failed: %v", err)
+	}
+
+	msg, ok := GetString(dec.Printer, "printer-state-message")
+	if !ok {
+		t.Fatalf("missing printer-state-message")
+	}
+	if strings.ContainsAny(msg, "\x1b\x00\r\n\u202E\u2066") {
+		t.Fatalf("CSO-04 regression: control/ANSI/bidi leaked from TagOctetString: %q", msg)
+	}
+	if !strings.Contains(msg, "FAKE-ERROR") || !strings.Contains(msg, "evil.exe") {
+		t.Errorf("expected sanitized visible text preserved, got %q", msg)
+	}
+
+	model, ok := GetString(dec.Printer, "printer-make-and-model")
+	if !ok {
+		t.Fatalf("missing printer-make-and-model")
+	}
+	if len(model) > maxSanitizedTextLen {
+		t.Errorf("oversized binary text not truncated: len=%d, want <=%d", len(model), maxSanitizedTextLen)
+	}
+
+	markers := GetStrings(dec.Printer, "marker-names")
+	if len(markers) != 2 {
+		t.Fatalf("marker-names len = %d, want 2 (%v)", len(markers), markers)
+	}
+	for i, m := range markers {
+		if strings.ContainsAny(m, "\x1b\x00\r\n\u202E") {
+			t.Errorf("marker-names[%d] leaked control/bidi: %q", i, m)
+		}
+	}
+}
+
+type sizeEnforcingJobSink struct {
+	*memJobSink
+	maxBytes int64
+	errLarge error
+}
+
+func (s *sizeEnforcingJobSink) SubmitJobDocument(ctx context.Context, slug string, jobID int, docFormat string, body io.Reader) error {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > s.maxBytes {
+		return s.errLarge
+	}
+	return s.memJobSink.SubmitJobDocument(ctx, slug, jobID, docFormat, bytes.NewReader(data))
+}
+
+func TestServerDocumentLimitTriggersTooLargeNotSilentTruncation(t *testing.T) {
+	const limit int64 = 1024
+	errJobTooLarge := errors.New("job exceeds max document bytes")
+
+	qp := &memQueueProvider{
+		queues: map[string]*QueueInfo{
+			"hp-limit": {
+				Slug:          "hp-limit",
+				DisplayName:   "HP Limit Test",
+				State:         3,
+				AcceptingJobs: true,
+			},
+		},
+	}
+	sink := &sizeEnforcingJobSink{
+		memJobSink: newMemJobSink(),
+		maxBytes:   limit,
+		errLarge:   errJobTooLarge,
+	}
+	srv := NewServer(qp, sink, NewSubscriptionStore())
+	srv.maxDocBytes = limit
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ep := endpointFromTestServer(t, ts, "ipp/printers/hp-limit")
+	client := NewClient(ClientOptions{AllowLoopbackForTests: true})
+	ctx := context.Background()
+
+	// 1. Exact limit succeeds on both Print-Job and Send-Document.
+	exact := bytes.Repeat([]byte("A"), int(limit))
+	if _, err := client.PrintJob(ctx, ep, identity.QuirkProfile{}, "", JobRequest{JobName: "Exact"}, "image/pwg-raster", bytes.NewReader(exact), limit); err != nil {
+		t.Fatalf("Print-Job at exact limit failed: %v", err)
+	}
+	jid, err := client.CreateJob(ctx, ep, identity.QuirkProfile{}, "", JobRequest{JobName: "ExactSend"})
+	if err != nil {
+		t.Fatalf("Create-Job failed: %v", err)
+	}
+	if err := client.SendDocument(ctx, ep, identity.QuirkProfile{}, "", jid, "image/pwg-raster", bytes.NewReader(exact), limit); err != nil {
+		t.Fatalf("Send-Document at exact limit failed: %v", err)
+	}
+
+	// 2. limit+1 (and limit+512) MUST NOT silently truncate; sink MUST observe > limit and fail!
+	for _, size := range []int64{limit + 1, limit + 512} {
+		over := bytes.Repeat([]byte("B"), int(size))
+		if _, err := client.PrintJob(ctx, ep, identity.QuirkProfile{}, "", JobRequest{JobName: "OverPrint"}, "image/pwg-raster", bytes.NewReader(over), size); err == nil {
+			t.Fatalf("CSO-06 regression: Print-Job of %d bytes (limit %d) silently truncated instead of failing!", size, limit)
+		}
+
+		jid2, err := client.CreateJob(ctx, ep, identity.QuirkProfile{}, "", JobRequest{JobName: "OverSend"})
+		if err != nil {
+			t.Fatalf("Create-Job for oversized Send-Document failed: %v", err)
+		}
+		if err := client.SendDocument(ctx, ep, identity.QuirkProfile{}, "", jid2, "image/pwg-raster", bytes.NewReader(over), size); err == nil {
+			t.Fatalf("CSO-06 regression: Send-Document of %d bytes (limit %d) silently truncated instead of failing!", size, limit)
+		}
+	}
+}
+
+func TestServerRejectsInvalidCopies(t *testing.T) {
+	qp := &memQueueProvider{
+		queues: map[string]*QueueInfo{
+			"hp-copies": {
+				Slug:          "hp-copies",
+				DisplayName:   "HP Copies Test",
+				State:         3,
+				AcceptingJobs: true,
+			},
+		},
+	}
+	sink := newMemJobSink()
+	srv := NewServer(qp, sink, NewSubscriptionStore())
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ep := endpointFromTestServer(t, ts, "ipp/printers/hp-copies")
+	client := NewClient(ClientOptions{AllowLoopbackForTests: true})
+	ctx := context.Background()
+
+	sendWithCopies := func(op goipp.Op, attr *goipp.Attribute) goipp.Status {
+		req := NewRequest(goipp.DefaultVersion, op, 77, ep.URI())
+		req.Operation.Add(goipp.MakeAttribute("document-format", goipp.TagMimeType, goipp.String("image/pwg-raster")))
+		if attr != nil {
+			req.Job.Add(*attr)
+		}
+		var doc io.Reader
+		var docLen int64
+		if op == goipp.OpPrintJob {
+			b := []byte("tiny")
+			doc = bytes.NewReader(b)
+			docLen = int64(len(b))
+		}
+		resp, err := client.doIPP(ctx, ep, identity.QuirkProfile{}, "", nil, req, doc, docLen)
+		if err != nil {
+			t.Fatalf("doIPP(%s) transport error: %v", op, err)
+		}
+		return goipp.Status(resp.Code)
+	}
+
+	badAttrs := []struct {
+		name string
+		attr goipp.Attribute
+	}{
+		{"zero", goipp.MakeAttribute("copies", goipp.TagInteger, goipp.Integer(0))},
+		{"negative", goipp.MakeAttribute("copies", goipp.TagInteger, goipp.Integer(-5))},
+		{"above_999", goipp.MakeAttribute("copies", goipp.TagInteger, goipp.Integer(MaxIPPCopies+1))},
+		{"huge_int", goipp.MakeAttribute("copies", goipp.TagInteger, goipp.Integer(1<<30))},
+		{"non_integer_tag", goipp.MakeAttribute("copies", goipp.TagText, goipp.String("2"))},
+	}
+
+	for _, op := range []goipp.Op{goipp.OpCreateJob, goipp.OpPrintJob, goipp.OpValidateJob} {
+		for _, tc := range badAttrs {
+			a := tc.attr
+			if got := sendWithCopies(op, &a); got != goipp.StatusErrorAttributesOrValues {
+				t.Errorf("CSO-02 regression: op=%s copies=%s status=%s, want %s", op, tc.name, got, goipp.StatusErrorAttributesOrValues)
+			}
+		}
+		// Valid boundary values: omitted (default 1), 1, and 999.
+		if got := sendWithCopies(op, nil); got != goipp.StatusOk {
+			t.Errorf("op=%s omitted copies status=%s, want StatusOk", op, got)
+		}
+		a1 := goipp.MakeAttribute("copies", goipp.TagInteger, goipp.Integer(1))
+		if got := sendWithCopies(op, &a1); got != goipp.StatusOk {
+			t.Errorf("op=%s copies=1 status=%s, want StatusOk", op, got)
+		}
+		a999 := goipp.MakeAttribute("copies", goipp.TagInteger, goipp.Integer(MaxIPPCopies))
+		if got := sendWithCopies(op, &a999); got != goipp.StatusOk {
+			t.Errorf("op=%s copies=%d status=%s, want StatusOk", op, MaxIPPCopies, got)
+		}
+	}
+}
+
+func TestGetNotificationsDeduplicatesSubIDs(t *testing.T) {
+	store := NewSubscriptionStore()
+	sub1, err := store.Create("p1", []string{"printer-state-changed"}, 600)
+	if err != nil {
+		t.Fatalf("Create sub1: %v", err)
+	}
+	sub2, err := store.Create("p1", []string{"printer-state-changed"}, 600)
+	if err != nil {
+		t.Fatalf("Create sub2: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		store.Publish("p1", Event{EventName: "printer-state-changed", PrinterState: 3})
+	}
+
+	// Repeat sub1.ID 1000 times — MUST return only 5 events, NOT 5000!
+	repeated := make([]int, 1000)
+	for i := range repeated {
+		repeated[i] = sub1.ID
+	}
+	evs, err := store.GetNotifications("p1", repeated, nil)
+	if err != nil {
+		t.Fatalf("GetNotifications failed: %v", err)
+	}
+	if len(evs) != 5 {
+		t.Fatalf("DiD #5 regression: got %d events for 1000 duplicate subIDs, want 5", len(evs))
+	}
+
+	// Interleaved duplicates across two distinct subscriptions: 5 + 5 = 10 events.
+	mixed := []int{sub1.ID, sub2.ID, sub1.ID, 999999, sub2.ID, sub1.ID}
+	evs2, err := store.GetNotifications("p1", mixed, nil)
+	if err != nil {
+		t.Fatalf("GetNotifications mixed failed: %v", err)
+	}
+	if len(evs2) != 10 {
+		t.Fatalf("mixed dedup got %d events, want 10", len(evs2))
+	}
+}

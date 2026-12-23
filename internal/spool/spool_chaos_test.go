@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +25,8 @@ import (
 	"github.com/David-BOOM/OpenPrinterDriver/internal/ipp"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/mockprinter"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/raster"
+	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
+	"github.com/David-BOOM/OpenPrinterDriver/internal/transport"
 	"github.com/OpenPrinting/goipp"
 )
 
@@ -1103,5 +1109,481 @@ func TestConcurrencyInvariantPerPrinterSerialization(t *testing.T) {
 	}
 	if len(mp2.CapturedJobs()) != 2 {
 		t.Fatalf("expected 2 concurrent jobs on mp2, got %d", len(mp2.CapturedJobs()))
+	}
+}
+
+// CSO-01 regression: a TLS-pinned printer (PinnedSPKI != "") must NEVER fall back
+// to plaintext IPP/RAW/LPR when IPPS fails with a non-cert error such as TCP RST.
+func TestSpoolPinnedIPPSNeverDowngradesOnTCPReset(t *testing.T) {
+	mp, err := mockprinter.Start(mockprinter.ProfileHPSmartTank())
+	if err != nil {
+		t.Fatalf("Start mockprinter: %v", err)
+	}
+	defer mp.Close()
+
+	if mp.IPPSPort() == 0 || mp.IPPPort() == 0 {
+		t.Fatalf("expected mockprinter with both IPPS and IPP ports; ipps=%d ipp=%d", mp.IPPSPort(), mp.IPPPort())
+	}
+
+	// Spin up a local listener that accepts and immediately sends TCP RST (SO_LINGER=0).
+	rstLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen rst: %v", err)
+	}
+	defer rstLn.Close()
+	rstPort := uint16(rstLn.Addr().(*net.TCPAddr).Port)
+	var rstHits atomic.Int32
+	go func() {
+		for {
+			c, aErr := rstLn.Accept()
+			if aErr != nil {
+				return
+			}
+			rstHits.Add(1)
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = c.Close()
+		}
+	}()
+
+	stateDir := t.TempDir()
+	store := identity.NewStore(filepath.Join(stateDir, "printers.json"))
+
+	// Record the mock printer and replace its endpoints with:
+	// 1) IPPS pointing at the TCP-RST listener (simulating MitM/dropped IPPS port)
+	// 2) Healthy plaintext IPP pointing at the live mockprinter IPP listener.
+	res, err := store.RecordObservation(mp.Observation())
+	if err != nil {
+		t.Fatalf("RecordObservation: %v", err)
+	}
+	printerID := res.Record.ID
+	rec, _ := store.Get(printerID)
+	rec.PinnedSPKI = mp.SPKI()
+	rec.Identity.TLSSPKISHA256 = mp.SPKI()
+	now := time.Now().UTC()
+	rec.Endpoints = []identity.Endpoint{
+		{
+			Transport:    identity.TransportIPPS,
+			Host:         "127.0.0.1",
+			Port:         rstPort,
+			ResourcePath: "/ipp/print",
+			LastSeen:     now,
+		},
+		{
+			Transport:    identity.TransportIPP,
+			Host:         "127.0.0.1",
+			Port:         mp.IPPPort(),
+			ResourcePath: "/ipp/print",
+			LastSeen:     now,
+		},
+	}
+	if err := store.Upsert(rec); err != nil {
+		t.Fatalf("Upsert pinned record: %v", err)
+	}
+
+	// Verify allowedEndpointsForRecord strips all non-IPPS endpoints when pinned.
+	allowed := allowedEndpointsForRecord(rec)
+	if len(allowed) != 1 || allowed[0].Transport != identity.TransportIPPS {
+		t.Fatalf("allowedEndpointsForRecord returned %+v, want only IPPS", allowed)
+	}
+
+	// Discovery returns no relocated IPPS endpoint (only the plaintext IPP endpoint).
+	disc := discovery.NewManager()
+	disc.AllowLoopbackForTests = true
+	disc.SubnetMinInterval = -1
+	disc.BrowseMDNSFunc = func(context.Context, discovery.MDNSOptions) ([]identity.Observation, error) { return nil, nil }
+	disc.DiscoverWSDFunc = func(context.Context, discovery.WSDOptions) ([]identity.Observation, error) { return nil, nil }
+	disc.LookupIPByMACFunc = func(string) ([]netip.Addr, error) { return nil, nil }
+	disc.ExtraProbers = []discovery.Prober{
+		discovery.ProberFunc(func(context.Context) ([]identity.Observation, error) {
+			return nil, nil
+		}),
+	}
+
+	mgr, err := NewManager(ManagerOptions{
+		StateDir:              stateDir,
+		Store:                 store,
+		Discovery:             disc,
+		AllowLoopbackForTests: true,
+		BackoffSchedule:       []time.Duration{25 * time.Millisecond, 25 * time.Millisecond},
+		BackoffJitter:         -1,
+		PreflightTimeout:      2 * time.Second,
+		RelocateTimeout:       200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	pwg := makeTestPWGRaster(t, 1)
+	job, err := mgr.Submit(context.Background(), printerID, "Pinned Secret Job", raster.FormatPWGRaster, raster.JobOptions{
+		ColorMode: raster.ColorModeColor,
+		Copies:    1,
+	}, bytes.NewReader(pwg))
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	// Wait through at least two retry cycles so IPPS FailureCount drops priority well below IPP.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		j, ok := mgr.GetJob(job.ID)
+		if ok && j.State == StateBackoffWait && j.RetryCount >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	j, _ := mgr.GetJob(job.ID)
+	if j.State != StateBackoffWait || j.RetryCount < 2 {
+		t.Fatalf("expected job in StateBackoffWait with RetryCount>=2, got state=%s retries=%d msg=%q", j.State, j.RetryCount, j.StatusMessage)
+	}
+	if rstHits.Load() < 2 {
+		t.Fatalf("expected IPPS RST listener to be hit >=2 times, got %d", rstHits.Load())
+	}
+
+	// HARD SECURITY INVARIANT: zero jobs and zero IPP probes hit plaintext IPP!
+	if caps := mp.CapturedJobs(); len(caps) != 0 {
+		t.Fatalf("SECURITY VIOLATION (CSO-01): pinned IPPS downgraded to plaintext; captured=%+v", caps)
+	}
+	if reqs := mp.RequestCount(goipp.OpGetPrinterAttributes); reqs != 0 {
+		t.Fatalf("SECURITY VIOLATION (CSO-01): plaintext IPP Get-Printer-Attributes was probed %d times", reqs)
+	}
+
+	// Cancel cleanly and verify zero plaintext cancel probes hit plaintext IPP.
+	if err := mgr.Cancel(context.Background(), job.ID); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	waitForJobState(t, mgr, job.ID, StateCanceled, 3*time.Second)
+	if caps := mp.CapturedJobs(); len(caps) != 0 {
+		t.Fatalf("SECURITY VIOLATION (CSO-01): unexpected captured jobs after cancel: %+v", caps)
+	}
+}
+
+// CSO-02 regression: panic during job execution is recovered per-job, marks that job
+// Failed, cryptographically wipes its payload, and keeps the worker alive for future jobs.
+func TestSpoolWorkerRecoverKeepsDaemonAlive(t *testing.T) {
+	mp, err := mockprinter.Start(mockprinter.ProfileHPSmartTank())
+	if err != nil {
+		t.Fatalf("Start mockprinter: %v", err)
+	}
+	defer mp.Close()
+
+	h := newChaosHarness(t, mp, true)
+
+	var firstPreflight atomic.Bool
+	unsub := h.mgr.Subscribe(func(j Job) {
+		if j.State == StatePreflight && j.Name == "Panic Job" && firstPreflight.CompareAndSwap(false, true) {
+			panic("simulated worker panic")
+		}
+	})
+	defer unsub()
+
+	pwg := makeTestPWGRaster(t, 1)
+	job1, err := h.mgr.Submit(context.Background(), h.printerID, "Panic Job", raster.FormatPWGRaster, raster.JobOptions{
+		ColorMode: raster.ColorModeColor,
+		Copies:    1,
+	}, bytes.NewReader(pwg))
+	if err != nil {
+		t.Fatalf("Submit job1: %v", err)
+	}
+
+	failed := waitForJobState(t, h.mgr, job1.ID, StateFailed, 5*time.Second)
+	if !strings.Contains(failed.StatusMessage, "simulated worker panic") {
+		t.Fatalf("expected failure status mentioning panic, got %q", failed.StatusMessage)
+	}
+	if h.mgr.PayloadStore().HasJobFiles(job1.ID) {
+		t.Fatalf("expected panicked job payload wiped, still exists on disk")
+	}
+
+	// Subsequent job on the same printer must still complete cleanly (worker stayed alive).
+	job2, err := h.mgr.Submit(context.Background(), h.printerID, "Healthy After Panic", raster.FormatPWGRaster, raster.JobOptions{
+		ColorMode: raster.ColorModeColor,
+		Copies:    1,
+	}, bytes.NewReader(pwg))
+	if err != nil {
+		t.Fatalf("Submit job2: %v", err)
+	}
+	waitForJobState(t, h.mgr, job2.ID, StateCompleted, 8*time.Second)
+	if caps := mp.CapturedJobs(); len(caps) != 1 || caps[0].JobName != "Healthy After Panic" {
+		t.Fatalf("expected only job2 captured after recovery, got %+v", caps)
+	}
+}
+
+// CSO-02 regression: enforce MaxActiveJobs=16, MaxPendingLocalJobs=64 + 10m TTL sweep,
+// copies strictly 1..999, and security.ValidateJobID in PayloadStore.
+func TestSpoolMaxActiveJobsAndPendingLocalCap(t *testing.T) {
+	mp, err := mockprinter.Start(mockprinter.ProfileHPSmartTank())
+	if err != nil {
+		t.Fatalf("Start mockprinter: %v", err)
+	}
+	defer mp.Close()
+
+	// Keep printer offline so submitted jobs stay non-terminal while testing admission caps.
+	if err := mp.SetOffline(true); err != nil {
+		t.Fatalf("SetOffline: %v", err)
+	}
+	h := newChaosHarness(t, mp, true)
+
+	// 1. Strict copies validation (1..999) in Submit and CreateLocalJob.
+	for _, badCopies := range []int{-5, 0, raster.MaxCopiesPerJob + 1, math.MaxInt/2 + 1} {
+		if _, err := h.mgr.Submit(context.Background(), h.printerID, "Bad Copies", raster.FormatPWGRaster, raster.JobOptions{
+			Copies: badCopies,
+		}, bytes.NewReader([]byte("x"))); !errors.Is(err, ErrInvalidCopies) || !errors.Is(err, raster.ErrInvalidCopies) {
+			t.Fatalf("Submit(copies=%d) err=%v, want ErrInvalidCopies & raster.ErrInvalidCopies", badCopies, err)
+		}
+		if _, err := h.mgr.CreateLocalJob(context.Background(), ipp.IncomingJob{
+			PrinterSlug: h.printerID,
+			JobName:     "Bad Local Copies",
+			Copies:      badCopies,
+		}); !errors.Is(err, ErrInvalidCopies) || !errors.Is(err, raster.ErrInvalidCopies) {
+			t.Fatalf("CreateLocalJob(copies=%d) err=%v, want ErrInvalidCopies & raster.ErrInvalidCopies", badCopies, err)
+		}
+	}
+
+	// 2. security.ValidateJobID enforced in PayloadStore with ErrInvalidJobID wrapping.
+	for _, badID := range []string{"", "../evil", "-leadingdash", strings.Repeat("a", 65), "job/slash"} {
+		if _, _, err := h.mgr.PayloadStore().WriteJob(badID, bytes.NewReader([]byte("x"))); !errors.Is(err, ErrInvalidJobID) || !errors.Is(err, security.ErrInvalidJobID) {
+			t.Fatalf("WriteJob(%q) err=%v, want ErrInvalidJobID wrapping security.ErrInvalidJobID", badID, err)
+		}
+	}
+
+	// 3. Enforce MaxActiveJobs = 16 in Submit and CreateLocalJob.
+	pwg := makeTestPWGRaster(t, 1)
+	activeIDs := make([]string, 0, MaxActiveJobs)
+	for i := 0; i < MaxActiveJobs; i++ {
+		j, err := h.mgr.Submit(context.Background(), h.printerID, fmt.Sprintf("Active-%d", i+1), raster.FormatPWGRaster, raster.JobOptions{
+			ColorMode: raster.ColorModeColor,
+			Copies:    1,
+		}, bytes.NewReader(pwg))
+		if err != nil {
+			t.Fatalf("Submit #%d failed unexpectedly: %v", i+1, err)
+		}
+		activeIDs = append(activeIDs, j.ID)
+	}
+
+	if _, err := h.mgr.Submit(context.Background(), h.printerID, "Overflow", raster.FormatPWGRaster, raster.JobOptions{
+		ColorMode: raster.ColorModeColor,
+		Copies:    1,
+	}, bytes.NewReader(pwg)); !errors.Is(err, ErrTooManyActiveJobs) {
+		t.Fatalf("17th Submit err=%v, want ErrTooManyActiveJobs", err)
+	}
+	if _, err := h.mgr.CreateLocalJob(context.Background(), ipp.IncomingJob{
+		PrinterSlug: h.printerID,
+		JobName:     "Overflow Local",
+		Copies:      1,
+	}); !errors.Is(err, ErrTooManyActiveJobs) {
+		t.Fatalf("CreateLocalJob at MaxActiveJobs err=%v, want ErrTooManyActiveJobs", err)
+	}
+
+	// Cancel all active jobs so active count drops to 0.
+	for _, id := range activeIDs {
+		if err := h.mgr.Cancel(context.Background(), id); err != nil {
+			t.Fatalf("Cancel(%s): %v", id, err)
+		}
+	}
+
+	// 4. Cap m.pendingLocal at MaxPendingLocalJobs = 64 + 10m TTL sweep on insert.
+	var firstLocalID int
+	for i := 0; i < MaxPendingLocalJobs; i++ {
+		localID, err := h.mgr.CreateLocalJob(context.Background(), ipp.IncomingJob{
+			PrinterSlug: h.printerID,
+			JobName:     fmt.Sprintf("Pending-%d", i+1),
+			Copies:      1,
+		})
+		if err != nil {
+			t.Fatalf("CreateLocalJob #%d failed: %v", i+1, err)
+		}
+		if i == 0 {
+			firstLocalID = localID
+		}
+	}
+	if _, err := h.mgr.CreateLocalJob(context.Background(), ipp.IncomingJob{
+		PrinterSlug: h.printerID,
+		JobName:     "Pending-Overflow",
+		Copies:      1,
+	}); !errors.Is(err, ErrTooManyPendingLocalJobs) {
+		t.Fatalf("65th CreateLocalJob err=%v, want ErrTooManyPendingLocalJobs", err)
+	}
+
+	// Expire one pending entry past PendingLocalJobTTL (10m) and verify insert sweeps it.
+	h.mgr.mu.Lock()
+	h.mgr.pendingLocal[firstLocalID].createdAt = time.Now().UTC().Add(-(PendingLocalJobTTL + time.Minute))
+	h.mgr.mu.Unlock()
+
+	if _, ok := h.mgr.GetLocalJob(context.Background(), h.printerID, firstLocalID); ok {
+		t.Fatal("expected expired pending local job to be invisible to GetLocalJob")
+	}
+	if _, err := h.mgr.CreateLocalJob(context.Background(), ipp.IncomingJob{
+		PrinterSlug: h.printerID,
+		JobName:     "After-TTL-Sweep",
+		Copies:      1,
+	}); err != nil {
+		t.Fatalf("CreateLocalJob after TTL expiration should succeed, got %v", err)
+	}
+}
+
+type slowChunkReader struct {
+	data  []byte
+	chunk int
+	delay time.Duration
+}
+
+func (r *slowChunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	if r.delay > 0 {
+		time.Sleep(r.delay)
+	}
+	n := len(p)
+	if r.chunk > 0 && n > r.chunk {
+		n = r.chunk
+	}
+	if n > len(r.data) {
+		n = len(r.data)
+	}
+	copy(p[:n], r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// DiD #6 regression: concurrent WriteJob uploads reserve in-flight quota under s.mu
+// so combined spool usage can never overshoot maxSpoolBytes.
+func TestSpoolConcurrentQuotaReservation(t *testing.T) {
+	const (
+		maxJobBytes   int64 = 8192
+		maxSpoolBytes int64 = 4096
+		workers             = 12
+		payloadSize         = 1400
+	)
+	ps, err := NewPayloadStore(t.TempDir(), maxJobBytes, maxSpoolBytes)
+	if err != nil {
+		t.Fatalf("NewPayloadStore: %v", err)
+	}
+	defer ps.Close()
+
+	payload := bytes.Repeat([]byte("Q"), payloadSize)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var succeeded, quotaErrs, otherErrs atomic.Int32
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			jobID := fmt.Sprintf("job_conc_%02d", idx)
+			<-start
+			_, _, wErr := ps.WriteJob(jobID, &slowChunkReader{
+				data:  payload,
+				chunk: 256,
+				delay: 2 * time.Millisecond,
+			})
+			switch {
+			case wErr == nil:
+				succeeded.Add(1)
+			case errors.Is(wErr, ErrSpoolQuotaExceeded):
+				quotaErrs.Add(1)
+				if ps.HasJobFiles(jobID) {
+					t.Errorf("failed job %s left files on disk", jobID)
+				}
+			default:
+				otherErrs.Add(1)
+				t.Errorf("WriteJob(%s) unexpected err: %v", jobID, wErr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if otherErrs.Load() != 0 {
+		t.Fatalf("unexpected write errors: %d", otherErrs.Load())
+	}
+	if succeeded.Load() < 1 {
+		t.Fatalf("expected at least 1 concurrent upload to succeed, got %d", succeeded.Load())
+	}
+	if quotaErrs.Load() < 1 {
+		t.Fatalf("expected concurrent uploads to hit ErrSpoolQuotaExceeded, got 0 (succeeded=%d)", succeeded.Load())
+	}
+
+	totalBytes, err := ps.TotalBytes()
+	if err != nil {
+		t.Fatalf("TotalBytes: %v", err)
+	}
+	if totalBytes > maxSpoolBytes {
+		t.Fatalf("QUOTA OVERSHOOT (DiD #6): TotalBytes=%d > maxSpoolBytes=%d (succeeded=%d)", totalBytes, maxSpoolBytes, succeeded.Load())
+	}
+
+	// Verify raw filesystem byte sum matches and all in-flight reservations were released.
+	entries, err := os.ReadDir(ps.JobsDir())
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var diskSum int64
+	for _, e := range entries {
+		if info, iErr := e.Info(); iErr == nil && !e.IsDir() {
+			diskSum += info.Size()
+		}
+	}
+	if diskSum > maxSpoolBytes {
+		t.Fatalf("QUOTA OVERSHOOT on disk: diskSum=%d > maxSpoolBytes=%d", diskSum, maxSpoolBytes)
+	}
+
+	ps.mu.Lock()
+	remReserved := ps.reservedBytes
+	remInFlight := len(ps.inFlightJobs)
+	ps.mu.Unlock()
+	if remReserved != 0 || remInFlight != 0 {
+		t.Fatalf("leaked in-flight reservation: reservedBytes=%d inFlightJobs=%d", remReserved, remInFlight)
+	}
+}
+
+// DiD #9 regression: when a paired printer has a recorded UUID, an endpoint omitting
+// printer-uuid must fail preflight as ErrPrinterUUIDMismatch unless explicit IPP 1.1 quirk applies.
+func TestSpoolPreflightOmittedUUIDFailsClosed(t *testing.T) {
+	rec := identity.PrinterRecord{
+		Identity: identity.PrinterIdentity{UUID: "11111111-2222-3333-4444-555555555555"},
+	}
+
+	// IPP 2.0 omitting UUID -> fail closed.
+	if err := checkPreflightUUID(rec, &ipp.PrinterStatus{
+		IPPVersion:  goipp.MakeVersion(2, 0),
+		PrinterUUID: "",
+	}); !errors.Is(err, transport.ErrPrinterUUIDMismatch) {
+		t.Fatalf("IPP 2.0 empty UUID err=%v, want ErrPrinterUUIDMismatch", err)
+	}
+
+	// IPP 1.1 omitting UUID WITHOUT ForceIPP11 -> fail closed.
+	if err := checkPreflightUUID(rec, &ipp.PrinterStatus{
+		IPPVersion:  goipp.MakeVersion(1, 1),
+		PrinterUUID: "",
+	}); !errors.Is(err, transport.ErrPrinterUUIDMismatch) {
+		t.Fatalf("IPP 1.1 without ForceIPP11 empty UUID err=%v, want ErrPrinterUUIDMismatch", err)
+	}
+
+	// IPP 1.1 omitting UUID WITH ForceIPP11 -> allowed.
+	rec11 := rec
+	rec11.Quirks.ForceIPP11 = true
+	if err := checkPreflightUUID(rec11, &ipp.PrinterStatus{
+		IPPVersion:  goipp.MakeVersion(1, 1),
+		PrinterUUID: "",
+	}); err != nil {
+		t.Fatalf("IPP 1.1 with ForceIPP11 empty UUID err=%v, want nil", err)
+	}
+
+	// Matching UUID -> allowed.
+	if err := checkPreflightUUID(rec, &ipp.PrinterStatus{
+		IPPVersion:  goipp.MakeVersion(2, 0),
+		PrinterUUID: "urn:uuid:11111111-2222-3333-4444-555555555555",
+	}); err != nil {
+		t.Fatalf("matching UUID err=%v, want nil", err)
+	}
+
+	// Different UUID -> fail closed.
+	if err := checkPreflightUUID(rec, &ipp.PrinterStatus{
+		IPPVersion:  goipp.MakeVersion(2, 0),
+		PrinterUUID: "urn:uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+	}); !errors.Is(err, transport.ErrPrinterUUIDMismatch) {
+		t.Fatalf("different UUID err=%v, want ErrPrinterUUIDMismatch", err)
 	}
 }

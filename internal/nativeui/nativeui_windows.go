@@ -1185,12 +1185,12 @@ func (a *win32App) layout() {
 	moveCtrl(a.btnRefr, w-pad-refW, s(9), refW, btnH)
 	moveCtrl(a.btnAdd, w-pad-refW-s(8)-addW, s(9), addW, btnH)
 	statusX := pad + s(216)
-	statusW := maxInt(100, (w-pad-refW-s(8)-addW)-statusX-s(8))
+	statusW := max(100, (w-pad-refW-s(8)-addW)-statusX-s(8))
 	moveCtrl(a.lblStatus, statusX, s(14), statusW, s(22))
 
 	// Tab control frame
 	tabY := headerH
-	tabH := maxInt(160, h-tabY-pad)
+	tabH := max(160, h-tabY-pad)
 	moveCtrl(a.tabCtrl, pad, tabY, w-2*pad, tabH)
 
 	// Inner page area inside SysTabControl32
@@ -1202,7 +1202,7 @@ func (a *win32App) layout() {
 	switch a.activeTab {
 	case 0: // Printers
 		stripH := s(64)
-		listH := maxInt(120, ih-stripH-btnH-s(20))
+		listH := max(120, ih-stripH-btnH-s(20))
 		moveCtrl(a.lvPrinters, ix, iy, iw, listH)
 		moveCtrl(a.supplyStrip, ix, iy+listH+s(8), iw, stripH)
 		by := iy + listH + stripH + s(16)
@@ -1224,16 +1224,16 @@ func (a *win32App) layout() {
 		}
 
 	case 1: // Direct Print
-		leftW := minInt(s(490), maxInt(s(360), iw*54/100))
+		leftW := min(s(490), max(s(360), iw*54/100))
 		rightX := ix + leftW + s(16)
-		rightW := maxInt(s(220), iw-leftW-s(16))
+		rightW := max(s(220), iw-leftW-s(16))
 
 		rowY := iy
 		rowH := s(24)
 		gap := s(8)
 		lblW := s(156)
 		fldX := ix + lblW + s(6)
-		fldW := maxInt(s(140), leftW-lblW-s(6))
+		fldW := max(s(140), leftW-lblW-s(6))
 		dropH := s(180)
 
 		moveCtrl(a.lblDpPrinter, ix, rowY+s(3), lblW, rowH)
@@ -1259,7 +1259,7 @@ func (a *win32App) layout() {
 		moveCtrl(a.lblDpNUp, ix, rowY+s(3), lblW, rowH)
 		nupW := s(128)
 		moveCtrl(a.cbDpNUp, fldX, rowY, nupW, dropH)
-		moveCtrl(a.chkDpBorders, fldX+nupW+s(10), rowY+s(2), maxInt(s(120), fldW-nupW-s(10)), rowH)
+		moveCtrl(a.chkDpBorders, fldX+nupW+s(10), rowY+s(2), max(s(120), fldW-nupW-s(10)), rowH)
 		rowY += rowH + gap
 
 		placeRow(a.lblDpOrder, a.cbDpOrder, dropH)
@@ -1291,12 +1291,12 @@ func (a *win32App) layout() {
 
 		// Right-hand Live Preview Box
 		capH := s(22)
-		prevH := maxInt(s(220), ih-capH-s(8))
+		prevH := max(s(220), ih-capH-s(8))
 		moveCtrl(a.previewBox, rightX, iy, rightW, prevH)
 		moveCtrl(a.lblPreviewCap, rightX, iy+prevH+s(4), rightW, capH)
 
 	case 2: // Jobs
-		listH := maxInt(140, ih-btnH-s(12))
+		listH := max(140, ih-btnH-s(12))
 		moveCtrl(a.lvJobs, ix, iy, iw, listH)
 		by := iy + listH + s(10)
 		bx := ix
@@ -1316,7 +1316,7 @@ func (a *win32App) layout() {
 
 	case 3: // OS Diagnostics
 		infoH := s(24)
-		listH := maxInt(140, ih-infoH-btnH-s(18))
+		listH := max(140, ih-infoH-btnH-s(18))
 		moveCtrl(a.lblDiagInfo, ix, iy, iw, infoH)
 		moveCtrl(a.lvDiag, ix, iy+infoH+s(6), iw, listH)
 		by := iy + infoH + listH + s(14)
@@ -1370,7 +1370,7 @@ func (a *win32App) triggerPreviewAsync() {
 		img := a.ctrl.RenderPreviewImage(filePath, opts, w, h)
 		bmp := NRGBAtoPreviewBitmap(img)
 		capText := fmt.Sprintf("Live Preview: %d-up · %s · %s (%s) · %s",
-			maxInt(1, opts.NUp), opts.Media, opts.ColorMode, opts.DitherMode, opts.Duplex)
+			max(1, opts.NUp), opts.Media, opts.ColorMode, opts.DitherMode, opts.Duplex)
 		a.previewMu.Lock()
 		a.previewBmp = bmp
 		a.previewInfo = capText
@@ -2490,7 +2490,7 @@ func paintSupplyStrip(hdc uintptr, rc winRect, a *win32App) {
 	x := rc.Left + s(10)
 	barW := s(130)
 	barH := s(12)
-	maxItems := minInt(len(p.Health.Supplies), 6)
+	maxItems := min(len(p.Health.Supplies), 6)
 	for i := 0; i < maxItems; i++ {
 		sup := p.Health.Supplies[i]
 		if x+barW > rc.Right-s(10) {
@@ -2658,7 +2658,7 @@ func moveCtrl(h uintptr, x, y, w, height int) {
 	if h == 0 {
 		return
 	}
-	_, _, _ = procMoveWindow.Call(h, uintptr(x), uintptr(y), uintptr(maxInt(0, w)), uintptr(maxInt(0, height)), 1)
+	_, _, _ = procMoveWindow.Call(h, uintptr(x), uintptr(y), uintptr(max(0, w)), uintptr(max(0, height)), 1)
 }
 
 func setWinText(h uintptr, s string) {

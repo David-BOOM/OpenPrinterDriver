@@ -16,7 +16,7 @@ const (
 
 type sseClient struct {
 	id uint64
-	ch chan []byte
+	ch chan Event
 }
 
 // EventHub manages Server-Sent Events (SSE) subscriptions with a hard bounded
@@ -76,18 +76,15 @@ func (h *EventHub) Close() {
 	}
 }
 
-// Publish serializes ev as a valid SSE frame and broadcasts it without blocking
-// slow subscribers (frames dropped for saturated clients).
+// Publish broadcasts ev to all active subscribers (HTTP SSE streams and
+// in-process Subscribe callers) without blocking slow subscribers (oldest
+// queued event is dropped for saturated clients).
 func (h *EventHub) Publish(ev Event) {
 	if ev.Type == "" {
 		return
 	}
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
-	}
-	frame, err := formatSSEFrame(ev)
-	if err != nil {
-		return
 	}
 
 	h.mu.Lock()
@@ -97,7 +94,7 @@ func (h *EventHub) Publish(ev Event) {
 	}
 	for _, c := range h.clients {
 		select {
-		case c.ch <- frame:
+		case c.ch <- ev:
 		default:
 			// Drop oldest queued message to keep live updates fresh without blocking.
 			select {
@@ -105,12 +102,26 @@ func (h *EventHub) Publish(ev Event) {
 			default:
 			}
 			select {
-			case c.ch <- frame:
+			case c.ch <- ev:
 			default:
 			}
 		}
 	}
 	h.mu.Unlock()
+}
+
+// Subscribe registers an in-process subscriber receiving typed Events directly
+// without HTTP or SSE framing overhead. Subscriptions count toward ClientCount
+// and MaxSSEClients (driving Health Watchdog adaptive polling). If the hub is
+// closed or at capacity, Subscribe returns a closed channel and a no-op cancel.
+func (h *EventHub) Subscribe() (<-chan Event, func()) {
+	client, ok := h.subscribe()
+	if !ok {
+		closedCh := make(chan Event)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+	return client.ch, func() { h.unsubscribe(client.id) }
 }
 
 // PublishToast is a convenience wrapper for broadcasting a toast notification.
@@ -134,7 +145,7 @@ func (h *EventHub) subscribe() (*sseClient, bool) {
 	}
 	c := &sseClient{
 		id: h.nextID.Add(1),
-		ch: make(chan []byte, sseClientBufSize),
+		ch: make(chan Event, sseClientBufSize),
 	}
 	h.clients[c.id] = c
 	count := len(h.clients)
@@ -226,9 +237,13 @@ func (h *EventHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-ctx.Done():
 			return
-		case msg, open := <-client.ch:
+		case ev, open := <-client.ch:
 			if !open {
 				return
+			}
+			msg, err := formatSSEFrame(ev)
+			if err != nil {
+				continue
 			}
 			if _, err := w.Write(msg); err != nil {
 				return

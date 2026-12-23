@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -292,7 +292,7 @@ func probeSNMPVersion(
 		for idx := range suppliesByIdx {
 			indices = append(indices, idx)
 		}
-		sort.Ints(indices)
+		slices.Sort(indices)
 		res.Supplies = make([]SNMPSupply, 0, len(indices))
 		for _, idx := range indices {
 			res.Supplies = append(res.Supplies, *suppliesByIdx[idx])

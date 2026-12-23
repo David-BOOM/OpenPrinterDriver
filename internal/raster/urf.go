@@ -2,10 +2,12 @@ package raster
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
 	"io"
+	"time"
 )
 
 // Apple Raster / URF (UNIRAST) constants.
@@ -124,6 +126,13 @@ func validateURFColorFormat(bpp, cs uint8) error {
 // Note: URF has no 1-bit mode; ColorModeGrayscale and ColorModeBiLevel are both
 // encoded as 8-bit sGray (0x00/0xFF for BiLevel). PackBits uses PackBitsURF mode.
 func EncodeURF(w io.Writer, pages []PageCanvas, opts JobOptions) error {
+	return encodeURFCtx(context.Background(), w, pages, opts, 0)
+}
+
+func encodeURFCtx(ctx context.Context, w io.Writer, pages []PageCanvas, opts JobOptions, pageTimeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(pages) == 0 {
 		return fmt.Errorf("%w: no pages to encode", ErrCorruptStream)
 	}
@@ -152,65 +161,74 @@ func EncodeURF(w io.Writer, pages []PageCanvas, opts JobOptions) error {
 	}
 
 	for _, page := range pages {
-		if page.Image == nil {
-			return fmt.Errorf("%w: nil page image", ErrCorruptStream)
-		}
-		b := page.Image.Bounds()
-		width, height := b.Dx(), b.Dy()
-		dpi := effectiveDPI(page.DPI, opts.TargetDPI)
-		if err := ValidateDimensions(width, height, dpi); err != nil {
-			return err
-		}
-
-		var (
-			bpp     uint8
-			cs      uint8
-			grayImg *image.Gray
-		)
-		switch opts.ColorMode {
-		case ColorModeBiLevel:
-			grayImg = ToBiLevel(page.Image, opts.DitherMode)
-			bpp = 8
-			cs = URFColorSpaceSGray
-		case ColorModeGrayscale:
-			grayImg = ToGrayscale(page.Image)
-			bpp = 8
-			cs = URFColorSpaceSGray
-		default:
-			bpp = 24
-			cs = URFColorSpaceSRGB
-		}
-
-		hdr := URFPageHeader{
-			BitsPerPixel: bpp,
-			ColorSpace:   cs,
-			Duplex:       duplex,
-			Quality:      quality,
-			Width:        uint32(width),
-			Height:       uint32(height),
-			DPI:          uint32(dpi),
-		}
-		if _, err := w.Write(hdr.MarshalBinary()); err != nil {
-			return err
-		}
-
-		unitBytes := int(bpp / 8)
-		bytesPerLine := width * unitBytes
-		img := page.Image
-		err := EncodePackBitsPage(w, height, bytesPerLine, unitBytes, PackBitsURF, func(y int, dst []byte) {
-			if bpp == 8 {
-				copy(dst, grayImg.Pix[y*grayImg.Stride:y*grayImg.Stride+width])
-				return
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if page.Image == nil {
+				return fmt.Errorf("%w: nil page image", ErrCorruptStream)
 			}
-			sRow := img.Pix[y*img.Stride:]
-			for x := 0; x < width; x++ {
-				si := x * 4
-				r, g, bl := compositeOverWhite(sRow[si], sRow[si+1], sRow[si+2], sRow[si+3])
-				di := x * 3
-				dst[di] = r
-				dst[di+1] = g
-				dst[di+2] = bl
+			b := page.Image.Bounds()
+			width, height := b.Dx(), b.Dy()
+			dpi := effectiveDPI(page.DPI, opts.TargetDPI)
+			if err := ValidateDimensions(width, height, dpi); err != nil {
+				return err
 			}
+
+			var (
+				bpp     uint8
+				cs      uint8
+				grayImg *image.Gray
+				convErr error
+			)
+			switch opts.ColorMode {
+			case ColorModeBiLevel:
+				grayImg, convErr = toBiLevelCtx(pctx, page.Image, opts.DitherMode)
+				if convErr != nil {
+					return convErr
+				}
+				bpp = 8
+				cs = URFColorSpaceSGray
+			case ColorModeGrayscale:
+				grayImg, convErr = toGrayscaleCtx(pctx, page.Image)
+				if convErr != nil {
+					return convErr
+				}
+				bpp = 8
+				cs = URFColorSpaceSGray
+			default:
+				bpp = 24
+				cs = URFColorSpaceSRGB
+			}
+
+			hdr := URFPageHeader{
+				BitsPerPixel: bpp,
+				ColorSpace:   cs,
+				Duplex:       duplex,
+				Quality:      quality,
+				Width:        uint32(width),
+				Height:       uint32(height),
+				DPI:          uint32(dpi),
+			}
+			if _, err := w.Write(hdr.MarshalBinary()); err != nil {
+				return err
+			}
+
+			unitBytes := int(bpp / 8)
+			bytesPerLine := width * unitBytes
+			img := page.Image
+			return encodePackBitsPageCtx(pctx, w, height, bytesPerLine, unitBytes, PackBitsURF, func(y int, dst []byte) {
+				if bpp == 8 {
+					copy(dst, grayImg.Pix[y*grayImg.Stride:y*grayImg.Stride+width])
+					return
+				}
+				sRow := img.Pix[y*img.Stride:]
+				for x := 0; x < width; x++ {
+					si := x * 4
+					r, g, bl := compositeOverWhite(sRow[si], sRow[si+1], sRow[si+2], sRow[si+3])
+					di := x * 3
+					dst[di] = r
+					dst[di+1] = g
+					dst[di+2] = bl
+				}
+			})
 		})
 		if err != nil {
 			return err
@@ -221,7 +239,11 @@ func EncodeURF(w io.Writer, pages []PageCanvas, opts JobOptions) error {
 
 // DecodeURF decodes an Apple Raster / UNIRAST stream into PageCanvases.
 func DecodeURF(r io.Reader) ([]PageCanvas, error) {
-	urfPages, err := DecodeURFWithHeaders(r)
+	return decodeURFCtx(context.Background(), r, 0)
+}
+
+func decodeURFCtx(ctx context.Context, r io.Reader, pageTimeout time.Duration) ([]PageCanvas, error) {
+	urfPages, err := decodeURFWithHeadersCtx(ctx, r, pageTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +257,13 @@ func DecodeURF(r io.Reader) ([]PageCanvas, error) {
 // DecodeURFWithHeaders decodes a UNIRAST stream and preserves each 32-byte page header.
 // Supports URF 0x80 white-fill-to-EOL PackBits packets with strict bounds checking.
 func DecodeURFWithHeaders(r io.Reader) ([]URFPage, error) {
+	return decodeURFWithHeadersCtx(context.Background(), r, 0)
+}
+
+func decodeURFWithHeadersCtx(ctx context.Context, r io.Reader, pageTimeout time.Duration) ([]URFPage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	br := bufio.NewReaderSize(r, 32*1024)
 	var fileHdr [URFFileHeaderSize]byte
 	if _, err := io.ReadFull(br, fileHdr[:]); err != nil {
@@ -255,6 +284,9 @@ func DecodeURFWithHeaders(r io.Reader) ([]URFPage, error) {
 	)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if declaredPages > 0 && uint32(len(pages)) >= declaredPages {
 			break
 		}
@@ -286,38 +318,40 @@ func DecodeURFWithHeaders(r io.Reader) ([]URFPage, error) {
 		totalMemory += pageBytes
 
 		rowStride := w * 4
-		initRows := minInt(h, 64)
+		initRows := min(h, 64)
 		var pix []byte
 		unitBytes := int(hdr.BitsPerPixel / 8)
 		bytesPerLine := w * unitBytes
 
-		err = DecodePackBitsPage(br, h, bytesPerLine, unitBytes, PackBitsURF, func(y, repeat int, row []byte) {
-			need := (y + repeat) * rowStride
-			if cap(pix) < need {
-				newCap := cap(pix) * 2
-				if newCap == 0 {
-					newCap = initRows * rowStride
+		err = runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			return decodePackBitsPageCtx(pctx, br, h, bytesPerLine, unitBytes, PackBitsURF, func(y, repeat int, row []byte) {
+				need := (y + repeat) * rowStride
+				if cap(pix) < need {
+					newCap := cap(pix) * 2
+					if newCap == 0 {
+						newCap = initRows * rowStride
+					}
+					if newCap < need {
+						newCap = need
+					}
+					maxCap := h * rowStride
+					if newCap > maxCap {
+						newCap = maxCap
+					}
+					grown := make([]byte, len(pix), newCap)
+					copy(grown, pix)
+					pix = grown
 				}
-				if newCap < need {
-					newCap = need
+				pix = pix[:need]
+				tmp := image.NRGBA{Pix: pix, Stride: rowStride, Rect: image.Rect(0, 0, w, y+repeat)}
+				decodeURFRowToNRGBA(&tmp, y, w, hdr.BitsPerPixel, row)
+				if repeat > 1 {
+					srcLine := pix[y*rowStride : y*rowStride+rowStride]
+					for k := 1; k < repeat; k++ {
+						copy(pix[(y+k)*rowStride:(y+k)*rowStride+rowStride], srcLine)
+					}
 				}
-				maxCap := h * rowStride
-				if newCap > maxCap {
-					newCap = maxCap
-				}
-				grown := make([]byte, len(pix), newCap)
-				copy(grown, pix)
-				pix = grown
-			}
-			pix = pix[:need]
-			tmp := image.NRGBA{Pix: pix, Stride: rowStride, Rect: image.Rect(0, 0, w, y+repeat)}
-			decodeURFRowToNRGBA(&tmp, y, w, hdr.BitsPerPixel, row)
-			if repeat > 1 {
-				srcLine := pix[y*rowStride : y*rowStride+rowStride]
-				for k := 1; k < repeat; k++ {
-					copy(pix[(y+k)*rowStride:(y+k)*rowStride+rowStride], srcLine)
-				}
-			}
+			})
 		})
 		if err != nil {
 			return nil, err

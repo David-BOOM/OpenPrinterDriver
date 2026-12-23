@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -269,7 +270,9 @@ func TestWatchdogLiveProbeSleepOfflineAndRelocate(t *testing.T) {
 		Discovery:             disc,
 		AllowLoopbackForTests: true,
 		RelocateGraceWindow:   120 * time.Millisecond,
-		SleepLatencyThreshold: 80 * time.Millisecond,
+		// Wide margin so a cold TLS+IPP probe under full parallel `go test ./...`
+		// CPU load never crosses the sleep-latency threshold.
+		SleepLatencyThreshold: 250 * time.Millisecond,
 		TickInterval:          20 * time.Millisecond,
 		OnChange: func(s HealthSnapshot) {
 			mu.Lock()
@@ -303,7 +306,7 @@ func TestWatchdogLiveProbeSleepOfflineAndRelocate(t *testing.T) {
 
 	// 2. Sleep vs Offline: sleep reason + wake latency => StateSleeping (loopback 3/none).
 	mp.SetPrinterState(mockprinter.PrinterStateIdle, "sleep")
-	mp.SetSleepDelay(100 * time.Millisecond)
+	mp.SetSleepDelay(300 * time.Millisecond)
 	snap, err = w.ProbeNow(ctx, printerID)
 	if err != nil {
 		t.Fatalf("sleep ProbeNow failed: %v", err)
@@ -481,5 +484,113 @@ func TestWatchdogCertPinMismatchHardAlert(t *testing.T) {
 	snap, err = w.ProbeNow(context.Background(), printerID)
 	if err != nil || snap.State != StateReady || snap.CertMismatchSPKI != "" {
 		t.Fatalf("expected Ready after re-trust, got %+v err=%v", snap, err)
+	}
+}
+
+func TestWatchdogPinnedIPPSNeverDowngradesToPlaintext(t *testing.T) {
+	mp, err := mockprinter.Start(mockprinter.ProfileHPSmartTank())
+	if err != nil {
+		t.Fatalf("start mockprinter: %v", err)
+	}
+	defer mp.Close()
+
+	ippEP, ok := mp.Endpoint(identity.TransportIPP)
+	if !ok {
+		t.Fatal("mock printer must expose plaintext IPP")
+	}
+	// Simulate the IPPS port being RST/closed by a LAN MitM: point the IPPS
+	// endpoint at a loopback port that refuses connections.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve dead port: %v", err)
+	}
+	deadPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	base := mp.Observation()
+	store := identity.NewStore("")
+	plainObs := base
+	plainObs.Endpoint = ippEP
+	res, err := store.RecordObservation(plainObs)
+	if err != nil {
+		t.Fatalf("record IPP observation: %v", err)
+	}
+	printerID := res.Record.ID
+	ippsObs := base
+	ippsObs.Endpoint = identity.Endpoint{Transport: identity.TransportIPPS, Host: "127.0.0.1", Port: deadPort, ResourcePath: ippEP.ResourcePath}
+	if _, err := store.RecordObservation(ippsObs); err != nil {
+		t.Fatalf("record IPPS observation: %v", err)
+	}
+
+	w := NewWatchdog(WatchdogOptions{
+		Store:                 store,
+		AllowLoopbackForTests: true,
+		RelocateGraceWindow:   time.Millisecond,
+		ProbeTimeout:          2 * time.Second,
+	})
+	ctx := context.Background()
+
+	// Control: unpinned, the plaintext IPP endpoint is reachable and healthy.
+	snap, err := w.ProbeNow(ctx, printerID)
+	if err != nil || snap.State != StateReady || snap.ActiveEndpoint.Transport != identity.TransportIPP {
+		t.Fatalf("unpinned control expected Ready via IPP, got %+v err=%v", snap, err)
+	}
+
+	// Pin IPPS: the closed IPPS port must NEVER fall back to plaintext IPP.
+	rec, _ := store.Get(printerID)
+	rec.PinnedSPKI = mp.SPKI()
+	if err := store.Upsert(rec); err != nil {
+		t.Fatalf("upsert pinned SPKI: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		snap, err = w.ProbeNow(ctx, printerID)
+		if err == nil {
+			t.Fatalf("probe %d: pinned IPPS printer with closed IPPS port must fail, got %+v", i, snap)
+		}
+		if snap.State == StateReady {
+			t.Fatalf("probe %d: silently downgraded to plaintext: %+v", i, snap)
+		}
+	}
+
+	// Passive plaintext hello (spoofable mDNS) must not attach a new endpoint.
+	before, _ := store.Get(printerID)
+	spoof := base
+	spoof.Endpoint = identity.Endpoint{Transport: identity.TransportRAW9100, Host: "127.0.0.1", Port: 40999}
+	w.handlePassiveHello(ctx, spoof)
+	after, _ := store.Get(printerID)
+	if len(after.Endpoints) != len(before.Endpoints) {
+		t.Fatalf("plaintext hello attached endpoint to pinned record: before=%d after=%d", len(before.Endpoints), len(after.Endpoints))
+	}
+	for _, ep := range after.Endpoints {
+		if ep.Transport == identity.TransportRAW9100 {
+			t.Fatalf("plaintext RAW9100 endpoint merged onto pinned record: %+v", ep)
+		}
+	}
+}
+
+func TestWatchdogOmittedUUIDFailsClosed(t *testing.T) {
+	prof := mockprinter.ProfileHPSmartTank()
+	prof.UUID = "" // Simulate a printer that suddenly omits printer-uuid on IPP 2.0
+	mp, err := mockprinter.Start(prof)
+	if err != nil {
+		t.Fatalf("start mockprinter: %v", err)
+	}
+	defer mp.Close()
+
+	store := identity.NewStore("")
+	obs := mp.Observation()
+	obs.Identity.UUID = "58f93a40-6700-4a1b-9c2d-001122334455"
+	res, err := store.RecordObservation(obs)
+	if err != nil {
+		t.Fatalf("record observation: %v", err)
+	}
+	rec := *res.Record
+	rec.PinnedSPKI = mp.SPKI()
+	if err := store.Upsert(rec); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	w := NewWatchdog(WatchdogOptions{Store: store, AllowLoopbackForTests: true, RelocateGraceWindow: time.Millisecond})
+	if snap, err := w.ProbeNow(context.Background(), rec.ID); err == nil || snap.State == StateReady {
+		t.Fatalf("omitted printer-uuid must fail closed when expected UUID is recorded, got %+v err=%v", snap, err)
 	}
 }

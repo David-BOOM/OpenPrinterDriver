@@ -8,13 +8,13 @@
 package identity
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -146,6 +146,10 @@ type QuirkProfile struct {
 
 // PrinterIdentity holds the 6-tier identity fingerprint signals for a printer.
 type PrinterIdentity struct {
+	// UUID is the normalized RFC 4122 printer-uuid observed from the printer.
+	// Because UUID is only set when observed and never cleared on merge,
+	// Identity.UUID != "" directly tracks whether a UUID has ever been seen
+	// for this printer (used by preflight to detect sudden UUID omission).
 	UUID          string   `json:"uuid,omitempty"`
 	Serial        string   `json:"serial,omitempty"`
 	MACs          []string `json:"macs,omitempty"`
@@ -220,24 +224,29 @@ func RankEndpoints(eps []Endpoint) []Endpoint {
 		ep.Priority = EndpointPriority(ep)
 		out[i] = ep
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.Priority != b.Priority {
-			return a.Priority > b.Priority
+	slices.SortStableFunc(out, func(a, b Endpoint) int {
+		if c := cmp.Compare(b.Priority, a.Priority); c != 0 {
+			return c
 		}
 		if !a.LastSuccess.Equal(b.LastSuccess) {
-			return a.LastSuccess.After(b.LastSuccess)
+			if a.LastSuccess.After(b.LastSuccess) {
+				return -1
+			}
+			return 1
 		}
 		if !a.LastSeen.Equal(b.LastSeen) {
-			return a.LastSeen.After(b.LastSeen)
+			if a.LastSeen.After(b.LastSeen) {
+				return -1
+			}
+			return 1
 		}
-		if a.Host != b.Host {
-			return a.Host < b.Host
+		if c := cmp.Compare(a.Host, b.Host); c != 0 {
+			return c
 		}
-		if a.Port != b.Port {
-			return a.Port < b.Port
+		if c := cmp.Compare(a.Port, b.Port); c != 0 {
+			return c
 		}
-		return a.ResourcePath < b.ResourcePath
+		return cmp.Compare(a.ResourcePath, b.ResourcePath)
 	})
 	return out
 }
@@ -566,6 +575,14 @@ func (g *Graph) mergeObservationDetailed(obs Observation) (rec *PrinterRecord, m
 		return cloneRecord(createdRec), 0, false, endpointAdded, false, true
 	}
 
+	// CSO-01: Whenever an existing record has an established IPPS TLS SPKI pin,
+	// refuse to merge or add any non-IPPS (ipp, raw9100, lpr515) endpoint onto
+	// that record. Unauthenticated mDNS/WSD plaintext announcements must never
+	// downgrade or hijack a pinned IPPS printer.
+	if hasEndpoint && NormalizeSPKI(matched.PinnedSPKI) != "" && normEp.Transport != TransportIPPS {
+		return cloneRecord(matched), tier, false, false, false, false
+	}
+
 	// Merge into existing matched record while preserving ID, Paired, OSQueueName, PinnedSPKI, CreatedAt.
 	prevModel := matched.Identity.MakeAndModel
 	mergeIdentity(&matched.Identity, obsID, matched.PinnedSPKI)
@@ -619,7 +636,7 @@ func (g *Graph) MarkEndpointSuccess(id string, ep Endpoint, at time.Time) bool {
 			break
 		}
 	}
-	if !found && target.Host != "" {
+	if !found && target.Host != "" && (NormalizeSPKI(rec.PinnedSPKI) == "" || target.Transport == TransportIPPS) {
 		target.LastSeen = at
 		target.LastSuccess = at
 		target.FailureCount = 0
@@ -865,7 +882,7 @@ func NormalizeMACs(macs []string) []string {
 	if len(out) == 0 {
 		return nil
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -979,7 +996,7 @@ func (g *Graph) sortedIDs() []string {
 	for id := range g.records {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 
@@ -1392,11 +1409,12 @@ func cloneRecord(r *PrinterRecord) *PrinterRecord {
 	cp := *r
 	cp.Identity.MACs = slices.Clone(r.Identity.MACs)
 	cp.Endpoints = slices.Clone(r.Endpoints)
-	cp.Capabilities = cloneCapabilities(r.Capabilities)
+	cp.Capabilities = r.Capabilities.Clone()
 	return &cp
 }
 
-func cloneCapabilities(c Capabilities) Capabilities {
+// Clone returns a deep copy of c with all slice and pointer fields cloned.
+func (c Capabilities) Clone() Capabilities {
 	cp := c
 	cp.DocumentFormats = slices.Clone(c.DocumentFormats)
 	cp.ColorModes = slices.Clone(c.ColorModes)

@@ -5,6 +5,7 @@ package nativeui
 import (
 	"context"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"strings"
@@ -103,7 +104,7 @@ func linuxShowInfo(ctx context.Context, tool linuxDialogTool, title, body string
 	case "zenity":
 		_ = exec.CommandContext(ctx, tool.path, "--info", "--title", title, "--text", body, "--no-markup").Run()
 	case "kdialog":
-		_ = exec.CommandContext(ctx, tool.path, "--title", title, "--msgbox", body).Run()
+		_ = exec.CommandContext(ctx, tool.path, "--title", title, "--msgbox", html.EscapeString(body)).Run()
 	}
 }
 
@@ -114,7 +115,7 @@ func linuxConfirm(ctx context.Context, tool linuxDialogTool, title, body string)
 	case "zenity":
 		cmd = exec.CommandContext(ctx, tool.path, "--question", "--title", title, "--text", body, "--no-markup")
 	case "kdialog":
-		cmd = exec.CommandContext(ctx, tool.path, "--title", title, "--warningyesno", body)
+		cmd = exec.CommandContext(ctx, tool.path, "--title", title, "--warningyesno", html.EscapeString(body))
 	default:
 		return false
 	}

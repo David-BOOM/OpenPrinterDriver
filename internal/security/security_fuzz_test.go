@@ -756,12 +756,27 @@ func TestSanitizersAndCommandInjection(t *testing.T) {
 		}
 	}
 
+	// ValidateJobID
+	for _, good := range []string{"j", "job-123", "Job_ABC-09", strings.Repeat("a", 64)} {
+		if err := ValidateJobID(good); err != nil {
+			t.Errorf("ValidateJobID(%q) = %v, want nil", good, err)
+		}
+	}
+	for _, bad := range []string{"", "-job", "_job", "../job", "job/1", "job\\1", "job 1", "job.1", "job\x00", strings.Repeat("a", 65)} {
+		if err := ValidateJobID(bad); !errors.Is(err, ErrInvalidJobID) {
+			t.Errorf("ValidateJobID(%q) = %v, want ErrInvalidJobID", bad, err)
+		}
+	}
+
 	// ValidateAdminURL
 	for _, good := range []string{
 		"http://192.168.1.50/",
 		"https://10.0.0.12:8443/status",
 		"http://172.16.1.20:8080/hp/device/webAccess",
 		"http://hp-laserjet.local/",
+		"https://hp-laserjet.local./status",
+		"http://office-printer/",
+		"http://NPI308D99:8080/info",
 	} {
 		if _, err := ValidateAdminURL(good); err != nil {
 			t.Errorf("ValidateAdminURL(%q) = %v, want nil", good, err)
@@ -776,6 +791,7 @@ func TestSanitizersAndCommandInjection(t *testing.T) {
 		"ftp://192.168.1.50/",
 		"http://127.0.0.1/",
 		"http://localhost/",
+		"http://localhost.local/",
 		"http://sub.localhost/",
 		"http://[::1]/",
 		"http://[::ffff:127.0.0.1]/",
@@ -794,6 +810,13 @@ func TestSanitizersAndCommandInjection(t *testing.T) {
 		"http://192.168.1.50:3389/",
 		"http://192.168.1.50/a\r\nb",
 		`http://192.168.1.50\evil`,
+		// CSO-05: multi-label public Internet domains MUST be rejected.
+		"https://phishing.example.com/",
+		"http://127.0.0.1.nip.io/",
+		"http://evil.com/admin",
+		"https://printer.corp.example.org/status",
+		"http://com./",
+		"http://.local/",
 	}
 	for _, bad := range badURLs {
 		if _, err := ValidateAdminURL(bad); err == nil {
@@ -876,6 +899,25 @@ func TestPrivateDirAndFileCrossPlatform(t *testing.T) {
 		t.Fatalf("OpenPrivateFile: %v", err)
 	}
 	_ = rf.Close()
+
+	// WritePrivateFileAtomic creates and atomically replaces a private file.
+	atomicPath := filepath.Join(dir, "atomic.json")
+	if err := WritePrivateFileAtomic(atomicPath, []byte("first")); err != nil {
+		t.Fatalf("WritePrivateFileAtomic(first): %v", err)
+	}
+	if err := WritePrivateFileAtomic(atomicPath, []byte("second")); err != nil {
+		t.Fatalf("WritePrivateFileAtomic(second): %v", err)
+	}
+	af, err := OpenPrivateFile(atomicPath)
+	if err != nil {
+		t.Fatalf("OpenPrivateFile(atomic): %v", err)
+	}
+	buf := make([]byte, 16)
+	n, _ := af.Read(buf)
+	_ = af.Close()
+	if string(buf[:n]) != "second" {
+		t.Fatalf("atomic file content = %q, want \"second\"", string(buf[:n]))
+	}
 }
 
 // FuzzHostAndSSRFGuard fuzzes the Host allowlist, browser-header detector,
@@ -896,6 +938,9 @@ func FuzzHostAndSSRFGuard(f *testing.F) {
 		{"fe80::1%eth0", 631},
 		{"192.168.1.50", 9100},
 		{"http://192.168.1.50/admin", 80},
+		{"https://phishing.example.com/", 443},
+		{"http://127.0.0.1.nip.io/", 80},
+		{"http://hp-laserjet.local/", 80},
 		{"javascript:alert(1)", 80},
 		{"http://0x7f000001/", 80},
 		{"/ipp/../admin?x=1", 631},
@@ -955,13 +1000,30 @@ func FuzzHostAndSSRFGuard(f *testing.F) {
 				t.Fatalf("ValidateQueueName accepted unsafe queue name %q", input)
 			}
 		}
+		if ValidateJobID(input) == nil {
+			if len(input) == 0 || len(input) > 64 || input[0] == '-' || input[0] == '_' ||
+				strings.ContainsAny(input, "./\\\r\n\x00 ") {
+				t.Fatalf("ValidateJobID accepted unsafe job ID %q", input)
+			}
+		}
 		_ = ValidateCUPSQueueID(input)
 
-		// 5. AdminURL invariants.
+		// 5. AdminURL invariants (including CSO-05: no public multi-label domains).
 		if cleaned, err := ValidateAdminURL(input); err == nil {
 			u, perr := url.Parse(cleaned)
 			if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 				t.Fatalf("ValidateAdminURL accepted unsafe URL %q -> %q", input, cleaned)
+			}
+			h := u.Hostname()
+			if addr, aerr := netip.ParseAddr(h); aerr == nil {
+				if err := ValidatePrinterIP(addr, false); err != nil {
+					t.Fatalf("ValidateAdminURL accepted unsafe IP %q -> %q", input, cleaned)
+				}
+			} else {
+				lh := strings.ToLower(strings.TrimSuffix(h, "."))
+				if strings.Contains(lh, ".") && !strings.HasSuffix(lh, ".local") {
+					t.Fatalf("ValidateAdminURL accepted non-.local multi-label domain %q -> %q", input, cleaned)
+				}
 			}
 		}
 

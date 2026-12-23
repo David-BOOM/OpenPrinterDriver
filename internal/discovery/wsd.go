@@ -332,9 +332,14 @@ func DiscoverWSD(ctx context.Context, opts WSDOptions) ([]identity.Observation, 
 		return nil, fmt.Errorf("wsd send probe: %w", err)
 	}
 
+	capLimit := scanPacketCap
+	if capLimit <= 0 {
+		capLimit = MaxScanPackets
+	}
 	buf := make([]byte, MaxWSDPacketSize)
 	var allMatches []WSDMatch
-	for {
+	packetsRead := 0
+	for packetsRead < capLimit {
 		if probeCtx.Err() != nil {
 			break
 		}
@@ -353,6 +358,7 @@ func DiscoverWSD(ctx context.Context, opts WSDOptions) ([]identity.Observation, 
 			}
 			break
 		}
+		packetsRead++
 		srcIP, ok := netip.AddrFromSlice(src.IP)
 		if !ok {
 			continue
@@ -360,6 +366,13 @@ func DiscoverWSD(ctx context.Context, opts WSDOptions) ([]identity.Observation, 
 		matches, err := ParseWSDProbeMatch(buf[:n], srcIP, opts.AllowLoopbackForTests)
 		if err != nil {
 			continue
+		}
+		if len(allMatches)+len(matches) > capLimit {
+			remaining := capLimit - len(allMatches)
+			if remaining > 0 {
+				allMatches = append(allMatches, matches[:remaining]...)
+			}
+			break
 		}
 		allMatches = append(allMatches, matches...)
 	}

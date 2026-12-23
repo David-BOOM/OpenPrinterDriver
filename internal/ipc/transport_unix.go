@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
@@ -34,13 +35,13 @@ func DefaultAddr(stateDir string) (string, error) {
 	} else if cache, err := os.UserCacheDir(); err == nil && cache != "" {
 		dir = filepath.Join(cache, "OpenPrinterDriver")
 	} else {
-		dir = filepath.Join(os.TempDir(), fmt.Sprintf("openprinterd-%d", os.Getuid()))
+		dir = filepath.Join(os.TempDir(), fmt.Sprintf("openprinterd-%d", os.Geteuid()))
 	}
 
 	sockPath := filepath.Join(dir, defaultSocketName)
 	if len(sockPath) > maxUnixSocketPathLen {
 		sum := sha256.Sum256([]byte(sockPath))
-		shortDir := filepath.Join(os.TempDir(), fmt.Sprintf("opd-%d-%s", os.Getuid(), hex.EncodeToString(sum[:4])))
+		shortDir := filepath.Join(os.TempDir(), fmt.Sprintf("opd-%d-%s", os.Geteuid(), hex.EncodeToString(sum[:4])))
 		sockPath = filepath.Join(shortDir, "ipc.sock")
 	}
 	return sockPath, nil
@@ -61,17 +62,79 @@ func ValidateAddr(addr string) error {
 	return nil
 }
 
+func verifyOwnerUID(info os.FileInfo, path string) error {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("%w: unable to verify owner UID for %s", security.ErrInsecurePermissions, path)
+	}
+	euid := uint32(os.Geteuid())
+	if st.Uid != euid {
+		return fmt.Errorf("%w: %s owned by UID %d, want %d", security.ErrInsecurePermissions, path, st.Uid, euid)
+	}
+	return nil
+}
+
+func validateSocketDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("ipc: lstat socket dir %s: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: parent %s", security.ErrReparsePoint, dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: parent %s is not a directory", ErrInvalidAddr, dir)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("%w: parent %s has mode %04o", security.ErrInsecurePermissions, dir, info.Mode().Perm())
+	}
+	return verifyOwnerUID(info, dir)
+}
+
+func verifyPeerConnUID(conn net.Conn, expectedUID uint32, peerUIDFn func(net.Conn) (uint32, error)) error {
+	if peerUIDFn == nil {
+		peerUIDFn = peerUIDFromConn
+	}
+	peerUID, err := peerUIDFn(conn)
+	if err != nil {
+		return err
+	}
+	if peerUID != expectedUID {
+		return fmt.Errorf("%w: peer UID %d does not match expected UID %d", security.ErrInsecurePermissions, peerUID, expectedUID)
+	}
+	return nil
+}
+
 type unixIPCListener struct {
 	net.Listener
-	path string
-	once sync.Once
+	path        string
+	expectedUID uint32
+	peerUIDFn   func(net.Conn) (uint32, error) // optional override for tests
+	once        sync.Once
+}
+
+func (l *unixIPCListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyPeerConnUID(conn, l.expectedUID, l.peerUIDFn); err != nil {
+			_ = conn.Close()
+			continue
+		}
+		return conn, nil
+	}
 }
 
 func (l *unixIPCListener) Close() error {
 	var err error
 	l.once.Do(func() {
 		err = l.Listener.Close()
-		if info, lerr := os.Lstat(l.path); lerr == nil && info.Mode()&os.ModeSocket != 0 && info.Mode()&os.ModeSymlink == 0 {
+		if info, lerr := os.Lstat(l.path); lerr == nil &&
+			info.Mode()&os.ModeSocket != 0 &&
+			info.Mode()&os.ModeSymlink == 0 &&
+			verifyOwnerUID(info, l.path) == nil {
 			_ = os.Remove(l.path)
 		}
 	})
@@ -87,6 +150,9 @@ func listenIPC(addr string) (net.Listener, error) {
 	if err := security.EnsurePrivateDir(dir); err != nil {
 		return nil, fmt.Errorf("ipc: private socket dir %s: %w", dir, err)
 	}
+	if err := validateSocketDir(dir); err != nil {
+		return nil, err
+	}
 
 	if info, err := os.Lstat(clean); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -94,6 +160,9 @@ func listenIPC(addr string) (net.Listener, error) {
 		}
 		if info.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%w: %s exists and is not a socket", ErrInvalidAddr, clean)
+		}
+		if err := verifyOwnerUID(info, clean); err != nil {
+			return nil, err
 		}
 		// Check if an active daemon is already listening on this socket.
 		probeConn, derr := net.DialTimeout("unix", clean, 200*time.Millisecond)
@@ -132,11 +201,20 @@ func listenIPC(addr string) (net.Listener, error) {
 		_ = os.Remove(clean)
 		return nil, fmt.Errorf("%w: %s has mode %04o", security.ErrInsecurePermissions, clean, info.Mode().Perm())
 	}
-	return &unixIPCListener{Listener: ln, path: clean}, nil
+	if err := verifyOwnerUID(info, clean); err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return &unixIPCListener{
+		Listener:    ln,
+		path:        clean,
+		expectedUID: uint32(os.Geteuid()),
+	}, nil
 }
 
-// Dial connects to the local Unix Domain Socket after rejecting symlinks and
-// insecure socket permissions.
+// Dial connects to the local Unix Domain Socket after rejecting symlinks,
+// non-owner UIDs, and insecure directory/socket permissions, and verifies
+// peer credentials on the connected socket.
 func Dial(ctx context.Context, addr string) (net.Conn, error) {
 	if strings.TrimSpace(addr) == "" {
 		var err error
@@ -149,8 +227,8 @@ func Dial(ctx context.Context, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	clean := filepath.Clean(addr)
-	if pInfo, err := os.Lstat(filepath.Dir(clean)); err == nil && pInfo.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: parent %s", security.ErrReparsePoint, filepath.Dir(clean))
+	if err := validateSocketDir(filepath.Dir(clean)); err != nil {
+		return nil, err
 	}
 	info, err := os.Lstat(clean)
 	if err != nil {
@@ -165,6 +243,17 @@ func Dial(ctx context.Context, addr string) (net.Conn, error) {
 	if info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%w: %s has mode %04o", security.ErrInsecurePermissions, clean, info.Mode().Perm())
 	}
+	if err := verifyOwnerUID(info, clean); err != nil {
+		return nil, err
+	}
 	var d net.Dialer
-	return d.DialContext(ctx, "unix", clean)
+	conn, err := d.DialContext(ctx, "unix", clean)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyPeerConnUID(conn, uint32(os.Geteuid()), nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }

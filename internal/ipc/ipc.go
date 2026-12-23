@@ -587,11 +587,11 @@ func (c *Client) Close() error {
 
 // Ping checks whether a local OpenPrinterDriver daemon is listening on this IPC address.
 func (c *Client) Ping(ctx context.Context) (webui.DaemonHealth, error) {
-	var out webui.DaemonHealth
-	if err := c.doJSON(ctx, http.MethodGet, "/ipc/v1/health", nil, &out); err != nil {
+	out, err := doIPCJSON[webui.DaemonHealth](c, ctx, http.MethodGet, "/ipc/v1/health", nil)
+	if err != nil {
 		return webui.DaemonHealth{}, err
 	}
-	return out, nil
+	return *out, nil
 }
 
 // DaemonStatus implements webui.DaemonStatusProvider.
@@ -605,47 +605,31 @@ func (c *Client) DaemonStatus(ctx context.Context) webui.DaemonHealth {
 
 // ListPrinters implements webui.PrinterBackend.
 func (c *Client) ListPrinters(ctx context.Context) ([]webui.PrinterView, error) {
-	var out []webui.PrinterView
-	if err := c.doJSON(ctx, http.MethodGet, "/ipc/v1/printers", nil, &out); err != nil {
+	out, err := doIPCJSON[[]webui.PrinterView](c, ctx, http.MethodGet, "/ipc/v1/printers", nil)
+	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	return *out, nil
 }
 
 // GetPrinter implements webui.PrinterBackend.
 func (c *Client) GetPrinter(ctx context.Context, id string) (*webui.PrinterView, error) {
-	var out webui.PrinterView
-	if err := c.doJSON(ctx, http.MethodGet, "/ipc/v1/printers/"+url.PathEscape(id), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.PrinterView](c, ctx, http.MethodGet, "/ipc/v1/printers/"+url.PathEscape(id), nil)
 }
 
 // DiscoverPrinters implements webui.PrinterBackend.
 func (c *Client) DiscoverPrinters(ctx context.Context) (*webui.DiscoverResponse, error) {
-	var out webui.DiscoverResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/printers/discover", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.DiscoverResponse](c, ctx, http.MethodPost, "/ipc/v1/printers/discover", nil)
 }
 
 // ProbePrinter implements webui.PrinterBackend.
 func (c *Client) ProbePrinter(ctx context.Context, req webui.ProbePrinterRequest) (*webui.DiscoveredPrinter, error) {
-	var out webui.DiscoveredPrinter
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/printers/probe", req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.DiscoveredPrinter](c, ctx, http.MethodPost, "/ipc/v1/printers/probe", req)
 }
 
 // PairPrinter implements webui.PrinterBackend.
 func (c *Client) PairPrinter(ctx context.Context, req webui.AddPrinterRequest) (*webui.PrinterView, error) {
-	var out webui.PrinterView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/printers/pair", req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.PrinterView](c, ctx, http.MethodPost, "/ipc/v1/printers/pair", req)
 }
 
 // UnpairPrinter implements webui.PrinterBackend.
@@ -655,35 +639,23 @@ func (c *Client) UnpairPrinter(ctx context.Context, id string) error {
 
 // UpdateQuirks implements webui.PrinterBackend.
 func (c *Client) UpdateQuirks(ctx context.Context, id string, req webui.UpdateQuirksRequest) (*webui.PrinterView, error) {
-	var out webui.PrinterView
-	if err := c.doJSON(ctx, http.MethodPatch, "/ipc/v1/printers/"+url.PathEscape(id)+"/quirks", req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.PrinterView](c, ctx, http.MethodPatch, "/ipc/v1/printers/"+url.PathEscape(id)+"/quirks", req)
 }
 
 // RetrustPrinter implements webui.PrinterBackend.
 func (c *Client) RetrustPrinter(ctx context.Context, id string, req webui.RetrustRequest) (*webui.PrinterView, error) {
-	var out webui.PrinterView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/printers/"+url.PathEscape(id)+"/retrust", req, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.PrinterView](c, ctx, http.MethodPost, "/ipc/v1/printers/"+url.PathEscape(id)+"/retrust", req)
 }
 
 // PrintTestPage implements webui.PrinterBackend.
 func (c *Client) PrintTestPage(ctx context.Context, id string) (*webui.JobView, error) {
-	var out webui.JobView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/printers/"+url.PathEscape(id)+"/test-page", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.JobView](c, ctx, http.MethodPost, "/ipc/v1/printers/"+url.PathEscape(id)+"/test-page", nil)
 }
 
 // InstallOSQueue implements webui.PrinterBackend.
 func (c *Client) InstallOSQueue(ctx context.Context, id string, queueName string) (*webui.PrinterView, *osprint.ActionResult, error) {
-	var out queueActionResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/printers/"+url.PathEscape(id)+"/queue", webui.InstallQueueRequest{QueueName: queueName}, &out); err != nil {
+	out, err := doIPCJSON[queueActionResponse](c, ctx, http.MethodPost, "/ipc/v1/printers/"+url.PathEscape(id)+"/queue", webui.InstallQueueRequest{QueueName: queueName})
+	if err != nil {
 		return nil, nil, err
 	}
 	return out.Printer, out.Result, nil
@@ -691,8 +663,8 @@ func (c *Client) InstallOSQueue(ctx context.Context, id string, queueName string
 
 // UninstallOSQueue implements webui.PrinterBackend.
 func (c *Client) UninstallOSQueue(ctx context.Context, id string) (*webui.PrinterView, *osprint.ActionResult, error) {
-	var out queueActionResponse
-	if err := c.doJSON(ctx, http.MethodDelete, "/ipc/v1/printers/"+url.PathEscape(id)+"/queue", nil, &out); err != nil {
+	out, err := doIPCJSON[queueActionResponse](c, ctx, http.MethodDelete, "/ipc/v1/printers/"+url.PathEscape(id)+"/queue", nil)
+	if err != nil {
 		return nil, nil, err
 	}
 	return out.Printer, out.Result, nil
@@ -700,11 +672,11 @@ func (c *Client) UninstallOSQueue(ctx context.Context, id string) (*webui.Printe
 
 // ListJobs implements webui.JobBackend.
 func (c *Client) ListJobs(ctx context.Context) ([]webui.JobView, error) {
-	var out []webui.JobView
-	if err := c.doJSON(ctx, http.MethodGet, "/ipc/v1/jobs", nil, &out); err != nil {
+	out, err := doIPCJSON[[]webui.JobView](c, ctx, http.MethodGet, "/ipc/v1/jobs", nil)
+	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	return *out, nil
 }
 
 // SubmitPrintJob implements webui.JobBackend, streaming body directly over local IPC.
@@ -744,44 +716,32 @@ func (c *Client) SubmitPrintJob(ctx context.Context, req webui.SubmitPrintReques
 
 // CancelJob implements webui.JobBackend.
 func (c *Client) CancelJob(ctx context.Context, id string) (*webui.JobView, error) {
-	var out webui.JobView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/cancel", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.JobView](c, ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/cancel", nil)
 }
 
 // RetryJob implements webui.JobBackend.
 func (c *Client) RetryJob(ctx context.Context, id string) (*webui.JobView, error) {
-	var out webui.JobView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/retry", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.JobView](c, ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/retry", nil)
 }
 
 // ResumeManualDuplex implements webui.JobBackend.
 func (c *Client) ResumeManualDuplex(ctx context.Context, id string) (*webui.JobView, error) {
-	var out webui.JobView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/resume-duplex", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.JobView](c, ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/resume-duplex", nil)
 }
 
 // ConfirmRetryJob implements webui.JobBackend.
 func (c *Client) ConfirmRetryJob(ctx context.Context, id string) (*webui.JobView, error) {
-	var out webui.JobView
-	if err := c.doJSON(ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/confirm-retry", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return doIPCJSON[webui.JobView](c, ctx, http.MethodPost, "/ipc/v1/jobs/"+url.PathEscape(id)+"/confirm-retry", nil)
 }
 
 // DiagnoseOS implements webui.DiagnosticsBackend.
 func (c *Client) DiagnoseOS(ctx context.Context) (*osprint.DiagnosticReport, error) {
-	var out osprint.DiagnosticReport
-	if err := c.doJSON(ctx, http.MethodGet, "/ipc/v1/diagnostics", nil, &out); err != nil {
+	return doIPCJSON[osprint.DiagnosticReport](c, ctx, http.MethodGet, "/ipc/v1/diagnostics", nil)
+}
+
+func doIPCJSON[T any](c *Client, ctx context.Context, method, path string, body any) (*T, error) {
+	var out T
+	if err := c.doJSON(ctx, method, path, body, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

@@ -6,11 +6,11 @@ package osprint
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	stdpath "path"
@@ -20,8 +20,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"crypto/rand"
 
 	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
 )
@@ -669,15 +667,20 @@ func (m *Manifest) Load() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	raw, err := os.ReadFile(m.path)
+	f, err := security.OpenPrivateFile(m.path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			m.data = ManifestData{
 				SchemaVersion: ManifestSchemaVersion,
 				Queues:        []OwnedQueueRecord{},
 			}
 			return nil
 		}
+		return fmt.Errorf("osprint: read manifest: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 4<<20))
+	if err != nil {
 		return fmt.Errorf("osprint: read manifest: %w", err)
 	}
 
@@ -713,33 +716,7 @@ func (m *Manifest) saveLocked() error {
 		return fmt.Errorf("osprint: marshal manifest: %w", err)
 	}
 	payload = append(payload, '\n')
-
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Errorf("osprint: temp suffix: %w", err)
-	}
-	tmpPath := filepath.Join(dir, "."+ManifestFileName+"."+hex.EncodeToString(rnd[:])+".tmp")
-
-	f, err := security.CreatePrivateFile(tmpPath)
-	if err != nil {
-		return fmt.Errorf("osprint: create temp manifest: %w", err)
-	}
-	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("osprint: write temp manifest: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("osprint: sync temp manifest: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("osprint: close temp manifest: %w", err)
-	}
-	if err := replaceFileAtomic(tmpPath, m.path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := security.WritePrivateFileAtomic(m.path, payload); err != nil {
 		return fmt.Errorf("osprint: replace manifest: %w", err)
 	}
 	return nil
@@ -876,24 +853,6 @@ func (m *Manifest) Service() *OwnedServiceRecord {
 	}
 	cp := *m.data.Service
 	return &cp
-}
-
-func replaceFileAtomic(tmpPath, dstPath string) error {
-	if err := os.Rename(tmpPath, dstPath); err == nil {
-		return nil
-	}
-	// On Windows, Rename fails if destination exists; replace via remove + rename retry.
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		_ = os.Remove(dstPath)
-		if err := os.Rename(tmpPath, dstPath); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	return lastErr
 }
 
 func hasUnsafeText(s string) bool {

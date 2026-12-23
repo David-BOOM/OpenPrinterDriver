@@ -1,12 +1,14 @@
 package raster
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ParsePageRanges parses a 1-based page range specification such as "1-3,5,7-9"
@@ -258,6 +260,13 @@ func nupCellCoord(index, cols, rows int, order NUpOrder) (col, row int) {
 // CRITICAL F1 Double-Imposition Guard: if opts.AlreadyImposed is true OR opts.NUp <= 1,
 // pages are passed through untouched at 1-up without shrinking again.
 func ImposeNUp(pages []PageCanvas, opts JobOptions) ([]PageCanvas, error) {
+	return imposeNUpCtx(context.Background(), pages, opts, 0)
+}
+
+func imposeNUpCtx(ctx context.Context, pages []PageCanvas, opts JobOptions, pageTimeout time.Duration) ([]PageCanvas, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(pages) == 0 {
 		return nil, nil
 	}
@@ -300,46 +309,73 @@ func ImposeNUp(pages []PageCanvas, opts JobOptions) ([]PageCanvas, error) {
 
 	perSheet := opts.NUp
 	numSheets := (len(pages) + perSheet - 1) / perSheet
+	if numSheets > MaxPagesPerJob {
+		return nil, fmt.Errorf("%w: N-up imposition produces %d sheets", ErrTooManyPages, numSheets)
+	}
+	sheetBytes := int64(layout.SheetWidth) * int64(layout.SheetHeight) * 4
+	if sheetBytes <= 0 || int64(numSheets) > MaxTotalDecodedBytes/sheetBytes {
+		return nil, fmt.Errorf("%w: N-up imposition (%d sheets of %dx%d) exceeds %d bytes", ErrTotalBytesExceeded, numSheets, layout.SheetWidth, layout.SheetHeight, MaxTotalDecodedBytes)
+	}
+
 	out := make([]PageCanvas, 0, numSheets)
 	borderColor := color.NRGBA{R: 0x88, G: 0x88, B: 0x88, A: 0xFF}
+	var totalBytes int64
 
 	for s := 0; s < numSheets; s++ {
-		sheetImg := newWhiteNRGBA(layout.SheetWidth, layout.SheetHeight)
-		start := s * perSheet
-		end := start + perSheet
-		if end > len(pages) {
-			end = len(pages)
+		if totalBytes+sheetBytes > MaxTotalDecodedBytes {
+			return nil, fmt.Errorf("%w: cumulative N-up output exceeds %d bytes", ErrTotalBytesExceeded, MaxTotalDecodedBytes)
 		}
+		totalBytes += sheetBytes
 
-		for idx := start; idx < end; idx++ {
-			src := pages[idx].Image
-			if src == nil {
-				return nil, fmt.Errorf("%w: nil page image at index %d", ErrCorruptStream, idx)
+		var sheet PageCanvas
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if err := pctx.Err(); err != nil {
+				return err
 			}
-			cell := layout.Cells[idx-start]
-			drawScaledIntoCell(sheetImg, cell, src, scaleMode)
-			if opts.NUpBorder {
-				strokeRect(sheetImg, cell, layout.BorderPx, borderColor)
-			}
-		}
+			sheetImg := newWhiteNRGBA(layout.SheetWidth, layout.SheetHeight)
+			start := s * perSheet
+			end := min(start+perSheet, len(pages))
 
-		out = append(out, PageCanvas{
-			Image:     sheetImg,
-			DPI:       dpi,
-			MediaName: mediaName,
+			for idx := start; idx < end; idx++ {
+				if err := pctx.Err(); err != nil {
+					return err
+				}
+				src := pages[idx].Image
+				if src == nil {
+					return fmt.Errorf("%w: nil page image at index %d", ErrCorruptStream, idx)
+				}
+				cell := layout.Cells[idx-start]
+				if err := drawScaledIntoCellCtx(pctx, sheetImg, cell, src, scaleMode); err != nil {
+					return err
+				}
+				if opts.NUpBorder {
+					strokeRect(sheetImg, cell, layout.BorderPx, borderColor)
+				}
+			}
+
+			sheet = PageCanvas{
+				Image:     sheetImg,
+				DPI:       dpi,
+				MediaName: mediaName,
+			}
+			return nil
 		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sheet)
 	}
 	return out, nil
 }
 
-// drawScaledIntoCell renders src into dst constrained to cell according to scaleMode,
+// drawScaledIntoCellCtx renders src into dst constrained to cell according to scaleMode,
 // using box-area averaging for strong downscales and bilinear filtering otherwise.
-func drawScaledIntoCell(dst *image.NRGBA, cell image.Rectangle, src *image.NRGBA, mode ScaleMode) {
+func drawScaledIntoCellCtx(ctx context.Context, dst *image.NRGBA, cell image.Rectangle, src *image.NRGBA, mode ScaleMode) error {
 	sb := src.Bounds()
 	srcW, srcH := sb.Dx(), sb.Dy()
 	cellW, cellH := cell.Dx(), cell.Dy()
 	if srcW <= 0 || srcH <= 0 || cellW <= 0 || cellH <= 0 {
-		return
+		return nil
 	}
 
 	var scale float64
@@ -365,12 +401,12 @@ func drawScaledIntoCell(dst *image.NRGBA, cell image.Rectangle, src *image.NRGBA
 	offX := cell.Min.X + (cellW-drawW)/2
 	offY := cell.Min.Y + (cellH-drawH)/2
 
-	clipX0 := maxInt(cell.Min.X, offX)
-	clipY0 := maxInt(cell.Min.Y, offY)
-	clipX1 := minInt(cell.Max.X, offX+drawW)
-	clipY1 := minInt(cell.Max.Y, offY+drawH)
+	clipX0 := max(cell.Min.X, offX)
+	clipY0 := max(cell.Min.Y, offY)
+	clipX1 := min(cell.Max.X, offX+drawW)
+	clipY1 := min(cell.Max.Y, offY+drawH)
 	if clipX0 >= clipX1 || clipY0 >= clipY1 {
-		return
+		return nil
 	}
 
 	invScaleX := float64(srcW) / float64(drawW)
@@ -378,6 +414,11 @@ func drawScaledIntoCell(dst *image.NRGBA, cell image.Rectangle, src *image.NRGBA
 	useAreaAvg := invScaleX > 2.0 || invScaleY > 2.0
 
 	for dy := clipY0; dy < clipY1; dy++ {
+		if (dy-clipY0)&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		dRow := dst.Pix[dy*dst.Stride:]
 		fy := float64(dy - offY)
 
@@ -398,6 +439,7 @@ func drawScaledIntoCell(dst *image.NRGBA, cell image.Rectangle, src *image.NRGBA
 			dRow[di+3] = 0xFF
 		}
 	}
+	return nil
 }
 
 func sampleBilinear(src *image.NRGBA, w, h int, sx, sy float64) (uint8, uint8, uint8) {
@@ -517,18 +559,4 @@ func strokeRect(img *image.NRGBA, rect image.Rectangle, thickness int, c color.N
 			img.SetNRGBA(rightX, y, c)
 		}
 	}
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

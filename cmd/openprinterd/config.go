@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
 )
@@ -196,34 +193,6 @@ func LoadConfig(stateDir string) (Config, error) {
 	return loaded, nil
 }
 
-// SaveConfig atomically writes config.json (schema_version=1) inside a
-// private-ACL stateDir (tmp -> fsync -> close -> atomic replace).
-func SaveConfig(stateDir string, cfg Config) error {
-	if strings.TrimSpace(stateDir) == "" {
-		return errors.New("config: stateDir is required")
-	}
-	if err := security.EnsurePrivateDir(stateDir); err != nil {
-		return fmt.Errorf("ensure state dir: %w", err)
-	}
-
-	toWrite := cfg
-	toWrite.SchemaVersion = ConfigSchemaVersion
-	if toWrite.IPPPort == 0 {
-		toWrite.IPPPort = DefaultIPPPort
-	}
-	if toWrite.UIPort == 0 {
-		toWrite.UIPort = DefaultUIPort
-	}
-	toWrite.StateDir = ""
-
-	data, err := json.MarshalIndent(toWrite, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-	data = append(data, '\n')
-	return writePrivateFileAtomic(filepath.Join(stateDir, ConfigFileName), data)
-}
-
 // LoadOrCreateAPIToken loads an existing private api.token or generates and
 // persists a fresh 256-bit CSPRNG token under strict OS ACLs. Called ONLY when
 // opt-in Web UI (--web-ui / --open-ui) is active.
@@ -242,7 +211,7 @@ func LoadOrCreateAPIToken(stateDir string) (*security.TokenStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate API token: %w", err)
 	}
-	if err := writePrivateFileAtomic(tokenPath, []byte(ts.Token()+"\n")); err != nil {
+	if err := security.WritePrivateFileAtomic(tokenPath, []byte(ts.Token()+"\n")); err != nil {
 		return nil, fmt.Errorf("persist api.token: %w", err)
 	}
 	return ts, nil
@@ -269,50 +238,4 @@ func ReadAPIToken(stateDir string) (string, error) {
 		return "", security.ErrInvalidToken
 	}
 	return tok, nil
-}
-
-func writePrivateFileAtomic(path string, content []byte) error {
-	dir := filepath.Dir(path)
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Errorf("random tmp suffix: %w", err)
-	}
-	tmpPath := filepath.Join(dir, fmt.Sprintf(".%s.%s.tmp", filepath.Base(path), hex.EncodeToString(rnd[:])))
-
-	f, err := security.CreatePrivateFile(tmpPath)
-	if err != nil {
-		return err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := f.Write(content); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	var renameErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		renameErr = os.Rename(tmpPath, path)
-		if renameErr == nil {
-			cleanup = false
-			return nil
-		}
-		if runtime.GOOS != "windows" {
-			break
-		}
-		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
-	}
-	return fmt.Errorf("atomic replace %s: %w", path, renameErr)
 }

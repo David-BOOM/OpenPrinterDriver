@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -223,22 +224,6 @@ func TestMDNSCompressionLoopAndBoundsProtection(t *testing.T) {
 		}
 		if len(pkt.Questions) != len(DefaultMDNSServices) {
 			t.Fatalf("len(Questions) = %d, want %d", len(pkt.Questions), len(DefaultMDNSServices))
-		}
-	})
-
-	t.Run("TTLCachePrune", func(t *testing.T) {
-		c := NewMDNSTTLCache()
-		t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
-		c.Put("k1", identity.Observation{Source: "mdns"}, 30*time.Second, t0)
-		c.Put("k2", identity.Observation{Source: "mdns"}, 120*time.Second, t0)
-		if got := len(c.Snapshot(t0.Add(10 * time.Second))); got != 2 {
-			t.Fatalf("Snapshot(+10s) = %d, want 2", got)
-		}
-		if removed := c.Prune(t0.Add(60 * time.Second)); removed != 1 {
-			t.Fatalf("Prune(+60s) = %d, want 1", removed)
-		}
-		if got := len(c.Snapshot(t0.Add(60 * time.Second))); got != 1 {
-			t.Fatalf("Snapshot(+60s) = %d, want 1", got)
 		}
 	})
 }
@@ -754,6 +739,102 @@ func TestManagerRelocateThreeStageEscalation(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for passive Hello event")
+		}
+	})
+}
+
+func TestScanPacketCapResistsUDPFlood(t *testing.T) {
+	if MaxScanPackets != 2000 {
+		t.Fatalf("MaxScanPackets = %d, want 2000", MaxScanPackets)
+	}
+
+	origCap := scanPacketCap
+	scanPacketCap = 10
+	defer func() { scanPacketCap = origCap }()
+
+	t.Run("WSDUDPFloodCapped", func(t *testing.T) {
+		srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer srvConn.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 4096)
+			_ = srvConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, clientAddr, rerr := srvConn.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			for i := 0; i < 40; i++ {
+				reply := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"
+               xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing"
+               xmlns:wsd="http://schemas.xmlsoap.org/ws/2005/04/discovery">
+  <soap:Body><wsd:ProbeMatches><wsd:ProbeMatch>
+    <wsa:EndpointReference><wsa:Address>urn:uuid:11111111-2222-4333-8444-%012d</wsa:Address></wsa:EndpointReference>
+    <wsd:Types>wsdp:Device print:PrintDeviceType</wsd:Types>
+    <wsd:XAddrs>http://127.0.0.1:3911/wsd</wsd:XAddrs>
+  </wsd:ProbeMatch></wsd:ProbeMatches></soap:Body>
+</soap:Envelope>`, i)
+				_, _ = srvConn.WriteToUDP([]byte(reply), clientAddr)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		start := time.Now()
+		obs, err := DiscoverWSD(context.Background(), WSDOptions{
+			Timeout:               3 * time.Second,
+			TargetAddr:            srvConn.LocalAddr().String(),
+			AllowLoopbackForTests: true,
+		})
+		elapsed := time.Since(start)
+		<-done
+		if err != nil {
+			t.Fatalf("DiscoverWSD failed: %v", err)
+		}
+		if len(obs) == 0 || len(obs) > 10 {
+			t.Fatalf("DiD #7 regression: WSD scan returned %d observations with cap=10 (want 1..10)", len(obs))
+		}
+		if elapsed >= 2*time.Second {
+			t.Fatalf("DiD #7 regression: DiscoverWSD waited %v instead of exiting promptly at packet cap=10", elapsed)
+		}
+	})
+
+	t.Run("MDNSUDPFloodCapped", func(t *testing.T) {
+		recvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP recv: %v", err)
+		}
+		defer recvConn.Close()
+
+		sendConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP send: %v", err)
+		}
+		defer sendConn.Close()
+
+		// Build a valid minimal mDNS response packet with 1 A record answer.
+		var pkt []byte
+		pkt = append(pkt, 0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+		pkt = appendWireName(pkt, "printer.local.")
+		pkt = append(pkt, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04, 192, 168, 1, 50)
+
+		dst := recvConn.LocalAddr().(*net.UDPAddr)
+		go func() {
+			for i := 0; i < 40; i++ {
+				_, _ = sendConn.WriteToUDP(pkt, dst)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		got := readBoundedMDNSPackets(ctx, recvConn)
+		if len(got) == 0 || len(got) > 10 {
+			t.Fatalf("DiD #7 regression: mDNS scan returned %d packets with cap=10 (want 1..10)", len(got))
 		}
 	})
 }

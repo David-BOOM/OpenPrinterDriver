@@ -169,7 +169,11 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "OpenPrinterDriver daemon is already running (IPP :%d, IPC %s).\n", health.IPPPort, client.Addr())
 			return ExitOK
 		}
-		return launchNativeUIOnIPC(ctx, client, health, cfg, stderr)
+		return launchNativeUI(ctx, nativeui.Config{
+			Backend:    client,
+			DaemonAddr: client.Addr(),
+			IPPPort:    health.IPPPort,
+		}, cfg, stderr)
 	}
 
 	// Start in-process daemon.
@@ -185,7 +189,7 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_ = d.Shutdown(shutCtx)
 	}()
 
-	printDaemonBanner(stdout, d, cfg)
+	printDaemonBanner(stdout, d)
 
 	if cfg.OpenWebUI {
 		if redeemURL, rerr := d.WebRedeemURL(); rerr == nil {
@@ -201,7 +205,12 @@ func cmdRun(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return ExitOK
 	}
 
-	return launchNativeUIInProcess(ctx, d, cfg, stderr)
+	return launchNativeUI(ctx, nativeui.Config{
+		Backend:    d,
+		Events:     d.Events(),
+		DaemonAddr: d.IPCAddr(),
+		IPPPort:    d.IPPPort(),
+	}, cfg, stderr)
 }
 
 // cmdService implements `openprinterd service` (Windows SCM headless Session 0 runner).
@@ -312,7 +321,11 @@ func runInteractiveDesktop(ctx context.Context, cfg Config, stdout, stderr io.Wr
 		if cfg.OpenWebUI && health.UIPort > 0 {
 			_ = openRunningWebUI(ctx, cfg.StateDir, health.UIPort)
 		}
-		return launchNativeUIOnIPC(ctx, client, health, cfg, stderr)
+		return launchNativeUI(ctx, nativeui.Config{
+			Backend:    client,
+			DaemonAddr: client.Addr(),
+			IPPPort:    health.IPPPort,
+		}, cfg, stderr)
 	}
 
 	// 2. No daemon running: start in-process daemon (Web UI strictly opt-in!).
@@ -336,47 +349,23 @@ func runInteractiveDesktop(ctx context.Context, cfg Config, stdout, stderr io.Wr
 		}
 	}
 
-	return launchNativeUIInProcess(ctx, d, cfg, stderr)
+	return launchNativeUI(ctx, nativeui.Config{
+		Backend:    d,
+		Events:     d.Events(),
+		DaemonAddr: d.IPCAddr(),
+		IPPPort:    d.IPPPort(),
+	}, cfg, stderr)
 }
 
-func launchNativeUIOnIPC(ctx context.Context, client *ipc.Client, health webui.DaemonHealth, cfg Config, stderr io.Writer) int {
-	ippPort := health.IPPPort
-	if ippPort <= 0 {
-		ippPort = cfg.IPPPort
+func launchNativeUI(ctx context.Context, uiCfg nativeui.Config, cfg Config, stderr io.Writer) int {
+	if uiCfg.IPPPort <= 0 {
+		uiCfg.IPPPort = cfg.IPPPort
 	}
-	app, err := nativeui.New(nativeui.Config{
-		Backend:        client,
-		DaemonAddr:     client.Addr(),
-		IPPPort:        ippPort,
-		StartMinimized: cfg.StartMinimized,
-		AppVersion:     AppVersion,
-		ForceTUI:       cfg.ForceTUI,
-		DisableTray:    cfg.DisableTray,
-	})
-	if err != nil {
-		ce := classifyError(err)
-		writeCLIError(stderr, false, ce)
-		return ce.ExitCode
-	}
-	if err := app.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		ce := classifyError(err)
-		writeCLIError(stderr, false, ce)
-		return ce.ExitCode
-	}
-	return ExitOK
-}
-
-func launchNativeUIInProcess(ctx context.Context, d *Daemon, cfg Config, stderr io.Writer) int {
-	app, err := nativeui.New(nativeui.Config{
-		Backend:        d,
-		Events:         d.Events(),
-		DaemonAddr:     d.IPCAddr(),
-		IPPPort:        d.IPPPort(),
-		StartMinimized: cfg.StartMinimized,
-		AppVersion:     AppVersion,
-		ForceTUI:       cfg.ForceTUI,
-		DisableTray:    cfg.DisableTray,
-	})
+	uiCfg.StartMinimized = cfg.StartMinimized
+	uiCfg.AppVersion = AppVersion
+	uiCfg.ForceTUI = cfg.ForceTUI
+	uiCfg.DisableTray = cfg.DisableTray
+	app, err := nativeui.New(uiCfg)
 	if err != nil {
 		ce := classifyError(err)
 		writeCLIError(stderr, false, ce)
@@ -683,7 +672,7 @@ func isBackgroundServiceEnv() bool {
 	return false
 }
 
-func printDaemonBanner(w io.Writer, d *Daemon, cfg Config) {
+func printDaemonBanner(w io.Writer, d *Daemon) {
 	fmt.Fprintf(w, "OpenPrinterDriver %s started\n", AppVersion)
 	fmt.Fprintf(w, "  IPP Loopback : http://127.0.0.1:%d/ipp/printers/<slug>\n", d.IPPPort())
 	fmt.Fprintf(w, "  Local IPC    : %s\n", d.IPCAddr())

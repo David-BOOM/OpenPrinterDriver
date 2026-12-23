@@ -215,8 +215,16 @@ func (s *Sender) sendIPP(ctx context.Context, req SendRequest) (*SendResult, err
 		}
 		expectedUUID := identity.NormalizeUUID(req.Printer.Identity.UUID)
 		gotUUID := identity.NormalizeUUID(st.PrinterUUID)
-		if gotUUID != "" && expectedUUID != "" && gotUUID != expectedUUID {
-			return nil, fmt.Errorf("%w: expected %s, endpoint answered with %s", ErrPrinterUUIDMismatch, expectedUUID, gotUUID)
+		if expectedUUID != "" {
+			if gotUUID == "" {
+				// Paired printer has a known UUID: fail closed if the endpoint
+				// suddenly omits printer-uuid (unless explicit legacy IPP 1.1 quirk is set).
+				if !(quirks.ForceIPP11 && st.IPPVersion == goipp.MakeVersion(1, 1)) {
+					return nil, fmt.Errorf("%w: expected %s, endpoint omitted printer-uuid", ErrPrinterUUIDMismatch, expectedUUID)
+				}
+			} else if gotUUID != expectedUUID {
+				return nil, fmt.Errorf("%w: expected %s, endpoint answered with %s", ErrPrinterUUIDMismatch, expectedUUID, gotUUID)
+			}
 		}
 		if st.IPPVersion == goipp.MakeVersion(1, 1) {
 			quirks.ForceIPP11 = true

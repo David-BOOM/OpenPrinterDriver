@@ -79,7 +79,7 @@ type Profile struct {
 // Clone returns a defensive deep copy of Profile.
 func (p Profile) Clone() Profile {
 	out := p
-	out.Capabilities = cloneCapabilities(p.Capabilities)
+	out.Capabilities = p.Capabilities.Clone()
 	if p.Markers != nil {
 		out.Markers = slices.Clone(p.Markers)
 	}
@@ -87,36 +87,6 @@ func (p Profile) Clone() Profile {
 		out.IPPFeatures = slices.Clone(p.IPPFeatures)
 	}
 	out.InitialChaos = p.InitialChaos.Clone()
-	return out
-}
-
-func cloneCapabilities(c identity.Capabilities) identity.Capabilities {
-	out := c
-	if c.DocumentFormats != nil {
-		out.DocumentFormats = slices.Clone(c.DocumentFormats)
-	}
-	if c.ColorModes != nil {
-		out.ColorModes = slices.Clone(c.ColorModes)
-	}
-	if c.SidesSupported != nil {
-		out.SidesSupported = slices.Clone(c.SidesSupported)
-	}
-	if c.MediaSupported != nil {
-		out.MediaSupported = slices.Clone(c.MediaSupported)
-	}
-	if c.ResolutionsDPI != nil {
-		out.ResolutionsDPI = slices.Clone(c.ResolutionsDPI)
-	}
-	if c.URFSupported != nil {
-		out.URFSupported = slices.Clone(c.URFSupported)
-	}
-	if c.PWGRasterSpaces != nil {
-		out.PWGRasterSpaces = slices.Clone(c.PWGRasterSpaces)
-	}
-	if c.SupportsCreateJob != nil {
-		v := *c.SupportsCreateJob
-		out.SupportsCreateJob = &v
-	}
 	return out
 }
 
@@ -603,7 +573,7 @@ func (m *MockPrinter) Observation() identity.Observation {
 	defer m.mu.RUnlock()
 
 	ep := m.primaryEndpointLocked()
-	caps := cloneCapabilities(m.profile.Capabilities)
+	caps := m.profile.Capabilities.Clone()
 	return identity.Observation{
 		Identity:     m.identityLocked(),
 		Endpoint:     ep,
@@ -631,7 +601,7 @@ func (m *MockPrinter) Observations() []identity.Observation {
 		if port == 0 {
 			return
 		}
-		caps := cloneCapabilities(m.profile.Capabilities)
+		caps := m.profile.Capabilities.Clone()
 		out = append(out, identity.Observation{
 			Identity: id,
 			Endpoint: identity.Endpoint{

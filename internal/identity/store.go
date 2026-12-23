@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
+
+	"github.com/David-BOOM/OpenPrinterDriver/internal/security"
 )
 
 var (
@@ -68,12 +70,18 @@ func (s *Store) Load() error {
 		return nil
 	}
 
-	data, err := os.ReadFile(s.path)
+	f, err := security.OpenPrivateFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.graph = NewGraph()
 			return nil
 		}
+		return fmt.Errorf("read identity store: %w", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, 16<<20))
+	if err != nil {
 		return fmt.Errorf("read identity store: %w", err)
 	}
 
@@ -120,7 +128,10 @@ func (s *Store) saveLocked() error {
 	}
 	data = append(data, '\n')
 
-	return atomicWriteFile(s.path, data)
+	if err := security.EnsurePrivateDir(filepath.Dir(s.path)); err != nil {
+		return fmt.Errorf("ensure identity store dir: %w", err)
+	}
+	return security.WritePrivateFileAtomic(s.path, data)
 }
 
 // Get returns a defensive copy of the PrinterRecord with the given ID.
@@ -271,69 +282,4 @@ func (s *Store) MarkEndpointFailure(id string, ep Endpoint, at time.Time) error 
 		return err
 	}
 	return nil
-}
-
-// atomicWriteFile writes data to a sibling temp file, fsyncs and closes it,
-// then atomically replaces targetPath (with Windows-safe transient lock retry).
-func atomicWriteFile(targetPath string, data []byte) error {
-	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create store dir: %w", err)
-	}
-
-	tmp, err := os.CreateTemp(dir, ".printers-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp store file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp store file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("fsync temp store file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp store file: %w", err)
-	}
-
-	if err := replaceFile(tmpPath, targetPath); err != nil {
-		return fmt.Errorf("atomic replace store file: %w", err)
-	}
-	cleanup = false
-
-	// Best-effort parent directory fsync on POSIX systems.
-	if runtime.GOOS != "windows" {
-		if d, err := os.Open(dir); err == nil {
-			_ = d.Sync()
-			_ = d.Close()
-		}
-	}
-	return nil
-}
-
-func replaceFile(src, dst string) error {
-	err := os.Rename(src, dst)
-	if err == nil || runtime.GOOS != "windows" {
-		return err
-	}
-	// On Windows, transient sharing violations (e.g. antivirus indexing) can
-	// briefly block MoveFileExW(MOVEFILE_REPLACE_EXISTING). Retry with short backoff.
-	backoff := 5 * time.Millisecond
-	for attempt := 0; attempt < 5; attempt++ {
-		time.Sleep(backoff)
-		backoff *= 2
-		if err = os.Rename(src, dst); err == nil {
-			return nil
-		}
-	}
-	return err
 }

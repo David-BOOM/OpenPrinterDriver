@@ -41,9 +41,8 @@ func RunTUIWithIO(ctx context.Context, ctrl *Controller, in io.Reader, out io.Wr
 	_ = ctrl.RefreshAll(ctx)
 
 	lines := make(chan string, 1)
-	eof := make(chan struct{})
 	go func() {
-		defer close(eof)
+		defer close(lines)
 		sc := bufio.NewScanner(in)
 		sc.Buffer(make([]byte, 4096), 64*1024)
 		for sc.Scan() {
@@ -65,8 +64,6 @@ func RunTUIWithIO(ctx context.Context, ctrl *Controller, in io.Reader, out io.Wr
 				return "", false
 			}
 			return strings.TrimSpace(line), true
-		case <-eof:
-			return "", false
 		}
 	}
 
@@ -105,7 +102,7 @@ func RunTUIWithIO(ctx context.Context, ctrl *Controller, in io.Reader, out io.Wr
 		}
 		if len(snap.Jobs) > 0 {
 			fmt.Fprintf(out, " Recent Jobs (%d):\n", len(snap.Jobs))
-			limit := minInt(len(snap.Jobs), 5)
+			limit := min(len(snap.Jobs), 5)
 			for i := 0; i < limit; i++ {
 				j := snap.Jobs[i]
 				fmt.Fprintf(out, "  - [%s] %s on %s (%s %d%%)\n",

@@ -3,11 +3,13 @@ package raster
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
 	"io"
 	"math"
+	"time"
 )
 
 // PWG 5102.4 wire format constants.
@@ -275,6 +277,13 @@ func pwgUnitBytes(bpp uint32) int {
 //   - NumCopies is ALWAYS 1 in the PWG header (F5 invariant).
 //   - PackBits NEVER emits control byte 0x80.
 func EncodePWG(w io.Writer, pages []PageCanvas, opts JobOptions) error {
+	return encodePWGCtx(context.Background(), w, pages, opts, 0)
+}
+
+func encodePWGCtx(ctx context.Context, w io.Writer, pages []PageCanvas, opts JobOptions, pageTimeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(pages) == 0 {
 		return fmt.Errorf("%w: no pages to encode", ErrCorruptStream)
 	}
@@ -298,133 +307,142 @@ func EncodePWG(w io.Writer, pages []PageCanvas, opts JobOptions) error {
 	}
 
 	for _, page := range pages {
-		if page.Image == nil {
-			return fmt.Errorf("%w: nil page image", ErrCorruptStream)
-		}
-		b := page.Image.Bounds()
-		width, height := b.Dx(), b.Dy()
-		dpi := effectiveDPI(page.DPI, opts.TargetDPI)
-		if err := ValidateDimensions(width, height, dpi); err != nil {
-			return err
-		}
-
-		mediaName := page.MediaName
-		if mediaName == "" {
-			mediaName = opts.MediaName
-		}
-		var pageSizePt [2]uint32
-		var pwgMediaName string
-		if mediaName != "" {
-			spec := LookupMedia(mediaName)
-			pwgMediaName = spec.PWGName
-			if width > height {
-				pageSizePt = [2]uint32{spec.HeightPt, spec.WidthPt}
-			} else {
-				pageSizePt = [2]uint32{spec.WidthPt, spec.HeightPt}
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if page.Image == nil {
+				return fmt.Errorf("%w: nil page image", ErrCorruptStream)
 			}
-		} else {
-			pageSizePt = [2]uint32{
-				uint32(math.Round(float64(width) * 72.0 / float64(dpi))),
-				uint32(math.Round(float64(height) * 72.0 / float64(dpi))),
+			b := page.Image.Bounds()
+			width, height := b.Dx(), b.Dy()
+			dpi := effectiveDPI(page.DPI, opts.TargetDPI)
+			if err := ValidateDimensions(width, height, dpi); err != nil {
+				return err
 			}
-		}
 
-		var cs, bpc, bpp, numColors uint32
-		var grayImg *image.Gray
-
-		switch opts.ColorMode {
-		case ColorModeBiLevel:
-			grayImg = ToBiLevel(page.Image, opts.DitherMode)
-			if opts.SupportsBlack1 {
-				cs = PWGColorSpaceBlack
-				bpc = 1
-				bpp = 1
-				numColors = 1
+			mediaName := page.MediaName
+			if mediaName == "" {
+				mediaName = opts.MediaName
+			}
+			var pageSizePt [2]uint32
+			var pwgMediaName string
+			if mediaName != "" {
+				spec := LookupMedia(mediaName)
+				pwgMediaName = spec.PWGName
+				if width > height {
+					pageSizePt = [2]uint32{spec.HeightPt, spec.WidthPt}
+				} else {
+					pageSizePt = [2]uint32{spec.WidthPt, spec.HeightPt}
+				}
 			} else {
-				// F2 fallback: additive 8-bit grayscale with crisp 0x00/0xFF pixels.
+				pageSizePt = [2]uint32{
+					uint32(math.Round(float64(width) * 72.0 / float64(dpi))),
+					uint32(math.Round(float64(height) * 72.0 / float64(dpi))),
+				}
+			}
+
+			var cs, bpc, bpp, numColors uint32
+			var grayImg *image.Gray
+			var convErr error
+
+			switch opts.ColorMode {
+			case ColorModeBiLevel:
+				grayImg, convErr = toBiLevelCtx(pctx, page.Image, opts.DitherMode)
+				if convErr != nil {
+					return convErr
+				}
+				if opts.SupportsBlack1 {
+					cs = PWGColorSpaceBlack
+					bpc = 1
+					bpp = 1
+					numColors = 1
+				} else {
+					// F2 fallback: additive 8-bit grayscale with crisp 0x00/0xFF pixels.
+					cs = PWGColorSpaceSGray
+					bpc = 8
+					bpp = 8
+					numColors = 1
+				}
+			case ColorModeGrayscale:
+				grayImg, convErr = toGrayscaleCtx(pctx, page.Image)
+				if convErr != nil {
+					return convErr
+				}
 				cs = PWGColorSpaceSGray
 				bpc = 8
 				bpp = 8
 				numColors = 1
-			}
-		case ColorModeGrayscale:
-			grayImg = ToGrayscale(page.Image)
-			cs = PWGColorSpaceSGray
-			bpc = 8
-			bpp = 8
-			numColors = 1
-		default:
-			cs = PWGColorSpaceSRGB
-			bpc = 8
-			bpp = 24
-			numColors = 3
-		}
-
-		bytesPerLine := uint32((uint64(bpp)*uint64(width) + 7) / 8)
-		if bytesPerLine > MaxScanlineBytes {
-			return fmt.Errorf("%w: %d bytes", ErrScanlineTooLarge, bytesPerLine)
-		}
-
-		cfTransform := page.CrossFeedTransform
-		if cfTransform != -1 {
-			cfTransform = 1
-		}
-		fTransform := page.FeedTransform
-		if fTransform != -1 {
-			fTransform = 1
-		}
-
-		hdr := PWGPageHeader{
-			PwgRaster:          "PwgRaster",
-			Duplex:             duplexVal,
-			HWResolution:       [2]uint32{uint32(dpi), uint32(dpi)},
-			NumCopies:          1, // F5 invariant: always 1 in raster header
-			PageSize:           pageSizePt,
-			Tumble:             tumbleVal,
-			Width:              uint32(width),
-			Height:             uint32(height),
-			BitsPerColor:       bpc,
-			BitsPerPixel:       bpp,
-			BytesPerLine:       bytesPerLine,
-			ColorOrder:         PWGColorOrderChunky,
-			ColorSpace:         cs,
-			NumColors:          numColors,
-			TotalPageCount:     uint32(len(pages)),
-			CrossFeedTransform: cfTransform,
-			FeedTransform:      fTransform,
-			AlternatePrimary:   0xFFFFFFFF,
-			PrintQuality:       quality,
-			PageSizeName:       pwgMediaName,
-		}
-
-		hdrBytes, err := hdr.MarshalBinary()
-		if err != nil {
-			return err
-		}
-		if _, err := w.Write(hdrBytes); err != nil {
-			return err
-		}
-
-		unitBytes := pwgUnitBytes(bpp)
-		img := page.Image
-		err = EncodePackBitsPage(w, height, int(bytesPerLine), unitBytes, PackBitsPWG, func(y int, dst []byte) {
-			switch cs {
-			case PWGColorSpaceBlack:
-				// Subtractive polarity: bit 1 = black ink, bit 0 = white paper.
-				PackBiLevelRowSubtractive(grayImg, y, dst)
-			case PWGColorSpaceSGray:
-				copy(dst, grayImg.Pix[y*grayImg.Stride:y*grayImg.Stride+width])
 			default:
-				sRow := img.Pix[y*img.Stride:]
-				for x := 0; x < width; x++ {
-					si := x * 4
-					r, g, bl := compositeOverWhite(sRow[si], sRow[si+1], sRow[si+2], sRow[si+3])
-					di := x * 3
-					dst[di] = r
-					dst[di+1] = g
-					dst[di+2] = bl
-				}
+				cs = PWGColorSpaceSRGB
+				bpc = 8
+				bpp = 24
+				numColors = 3
 			}
+
+			bytesPerLine := uint32((uint64(bpp)*uint64(width) + 7) / 8)
+			if bytesPerLine > MaxScanlineBytes {
+				return fmt.Errorf("%w: %d bytes", ErrScanlineTooLarge, bytesPerLine)
+			}
+
+			cfTransform := page.CrossFeedTransform
+			if cfTransform != -1 {
+				cfTransform = 1
+			}
+			fTransform := page.FeedTransform
+			if fTransform != -1 {
+				fTransform = 1
+			}
+
+			hdr := PWGPageHeader{
+				PwgRaster:          "PwgRaster",
+				Duplex:             duplexVal,
+				HWResolution:       [2]uint32{uint32(dpi), uint32(dpi)},
+				NumCopies:          1, // F5 invariant: always 1 in raster header
+				PageSize:           pageSizePt,
+				Tumble:             tumbleVal,
+				Width:              uint32(width),
+				Height:             uint32(height),
+				BitsPerColor:       bpc,
+				BitsPerPixel:       bpp,
+				BytesPerLine:       bytesPerLine,
+				ColorOrder:         PWGColorOrderChunky,
+				ColorSpace:         cs,
+				NumColors:          numColors,
+				TotalPageCount:     uint32(len(pages)),
+				CrossFeedTransform: cfTransform,
+				FeedTransform:      fTransform,
+				AlternatePrimary:   0xFFFFFFFF,
+				PrintQuality:       quality,
+				PageSizeName:       pwgMediaName,
+			}
+
+			hdrBytes, err := hdr.MarshalBinary()
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(hdrBytes); err != nil {
+				return err
+			}
+
+			unitBytes := pwgUnitBytes(bpp)
+			img := page.Image
+			return encodePackBitsPageCtx(pctx, w, height, int(bytesPerLine), unitBytes, PackBitsPWG, func(y int, dst []byte) {
+				switch cs {
+				case PWGColorSpaceBlack:
+					// Subtractive polarity: bit 1 = black ink, bit 0 = white paper.
+					PackBiLevelRowSubtractive(grayImg, y, dst)
+				case PWGColorSpaceSGray:
+					copy(dst, grayImg.Pix[y*grayImg.Stride:y*grayImg.Stride+width])
+				default:
+					sRow := img.Pix[y*img.Stride:]
+					for x := 0; x < width; x++ {
+						si := x * 4
+						r, g, bl := compositeOverWhite(sRow[si], sRow[si+1], sRow[si+2], sRow[si+3])
+						di := x * 3
+						dst[di] = r
+						dst[di+1] = g
+						dst[di+2] = bl
+					}
+				}
+			})
 		})
 		if err != nil {
 			return err
@@ -435,7 +453,11 @@ func EncodePWG(w io.Writer, pages []PageCanvas, opts JobOptions) error {
 
 // DecodePWG decodes a PWG 5102.4 raster stream into PageCanvases.
 func DecodePWG(r io.Reader) ([]PageCanvas, error) {
-	pwgPages, err := DecodePWGWithHeaders(r)
+	return decodePWGCtx(context.Background(), r, 0)
+}
+
+func decodePWGCtx(ctx context.Context, r io.Reader, pageTimeout time.Duration) ([]PageCanvas, error) {
+	pwgPages, err := decodePWGWithHeadersCtx(ctx, r, pageTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -449,6 +471,13 @@ func DecodePWG(r io.Reader) ([]PageCanvas, error) {
 // DecodePWGWithHeaders decodes a PWG 5102.4 stream and preserves each page's 1796-byte header.
 // Strictly bounded against dimension overflow, PackBits bombs, 0x80 control bytes, and OOM.
 func DecodePWGWithHeaders(r io.Reader) ([]PWGPage, error) {
+	return decodePWGWithHeadersCtx(context.Background(), r, 0)
+}
+
+func decodePWGWithHeadersCtx(ctx context.Context, r io.Reader, pageTimeout time.Duration) ([]PWGPage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	br := bufio.NewReaderSize(r, 32*1024)
 	var magic [4]byte
 	if _, err := io.ReadFull(br, magic[:]); err != nil {
@@ -465,6 +494,9 @@ func DecodePWGWithHeaders(r io.Reader) ([]PWGPage, error) {
 	)
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Peek 1 byte to distinguish clean EOF between pages from truncated header.
 		if _, err := br.Peek(1); err != nil {
 			if err == io.EOF {
@@ -495,37 +527,39 @@ func DecodePWGWithHeaders(r io.Reader) ([]PWGPage, error) {
 		// Lazily grow pixel storage as scanlines actually decode so truncated or
 		// adversarial headers cannot trigger upfront multi-hundred-MB allocations.
 		rowStride := w * 4
-		initRows := minInt(h, 64)
+		initRows := min(h, 64)
 		var pix []byte
 		unitBytes := pwgUnitBytes(hdr.BitsPerPixel)
 
-		err = DecodePackBitsPage(br, h, int(hdr.BytesPerLine), unitBytes, PackBitsPWG, func(y, repeat int, row []byte) {
-			need := (y + repeat) * rowStride
-			if cap(pix) < need {
-				newCap := cap(pix) * 2
-				if newCap == 0 {
-					newCap = initRows * rowStride
+		err = runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			return decodePackBitsPageCtx(pctx, br, h, int(hdr.BytesPerLine), unitBytes, PackBitsPWG, func(y, repeat int, row []byte) {
+				need := (y + repeat) * rowStride
+				if cap(pix) < need {
+					newCap := cap(pix) * 2
+					if newCap == 0 {
+						newCap = initRows * rowStride
+					}
+					if newCap < need {
+						newCap = need
+					}
+					maxCap := h * rowStride
+					if newCap > maxCap {
+						newCap = maxCap
+					}
+					grown := make([]byte, len(pix), newCap)
+					copy(grown, pix)
+					pix = grown
 				}
-				if newCap < need {
-					newCap = need
+				pix = pix[:need]
+				tmp := image.NRGBA{Pix: pix, Stride: rowStride, Rect: image.Rect(0, 0, w, y+repeat)}
+				decodePWGRowToNRGBA(&tmp, y, w, hdr.ColorSpace, hdr.BitsPerColor, row)
+				if repeat > 1 {
+					srcLine := pix[y*rowStride : y*rowStride+rowStride]
+					for k := 1; k < repeat; k++ {
+						copy(pix[(y+k)*rowStride:(y+k)*rowStride+rowStride], srcLine)
+					}
 				}
-				maxCap := h * rowStride
-				if newCap > maxCap {
-					newCap = maxCap
-				}
-				grown := make([]byte, len(pix), newCap)
-				copy(grown, pix)
-				pix = grown
-			}
-			pix = pix[:need]
-			tmp := image.NRGBA{Pix: pix, Stride: rowStride, Rect: image.Rect(0, 0, w, y+repeat)}
-			decodePWGRowToNRGBA(&tmp, y, w, hdr.ColorSpace, hdr.BitsPerColor, row)
-			if repeat > 1 {
-				srcLine := pix[y*rowStride : y*rowStride+rowStride]
-				for k := 1; k < repeat; k++ {
-					copy(pix[(y+k)*rowStride:(y+k)*rowStride+rowStride], srcLine)
-				}
-			}
+			})
 		})
 		if err != nil {
 			return nil, err

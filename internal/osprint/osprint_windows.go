@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -218,8 +219,16 @@ func (w *windowsQueueManager) Diagnose(ctx context.Context) (*DiagnosticReport, 
 	return report, nil
 }
 
+func windowsPowerShellPath() string {
+	root := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+}
+
 func runStaticPowerShell(ctx context.Context, staticScript string, extraEnv map[string]string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", staticScript)
+	cmd := exec.CommandContext(ctx, windowsPowerShellPath(), "-NoProfile", "-NonInteractive", "-Command", staticScript)
 	if len(extraEnv) > 0 {
 		env := append([]string(nil), os.Environ()...)
 		for k, v := range extraEnv {

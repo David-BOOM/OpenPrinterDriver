@@ -1,13 +1,14 @@
 package discovery
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -158,11 +159,11 @@ loop:
 
 	wg.Wait()
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if c := candidates[i].IP.Compare(candidates[j].IP); c != 0 {
-			return c < 0
+	slices.SortFunc(candidates, func(a, b SubnetCandidate) int {
+		if c := a.IP.Compare(b.IP); c != 0 {
+			return c
 		}
-		return candidates[i].Port < candidates[j].Port
+		return cmp.Compare(a.Port, b.Port)
 	})
 	if ctx.Err() != nil && len(candidates) == 0 {
 		return nil, ctx.Err()

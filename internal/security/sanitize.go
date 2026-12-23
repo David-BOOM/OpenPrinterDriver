@@ -23,6 +23,8 @@ var (
 	ErrInvalidUUID = errors.New("security: invalid UUID")
 	// ErrInvalidMIMEType indicates a malformed PDL MIME type string.
 	ErrInvalidMIMEType = errors.New("security: invalid MIME type")
+	// ErrInvalidJobID indicates a print job ID violates the strict allowlist.
+	ErrInvalidJobID = errors.New("security: invalid job ID")
 )
 
 // StripControlAndBidi removes C0/C1 control characters (including NUL, CR, LF),
@@ -71,6 +73,23 @@ func isControlOrBidi(r rune) bool {
 	default:
 		return false
 	}
+}
+
+// ValidateJobID enforces ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ for spool/API/IPC job IDs.
+func ValidateJobID(id string) error {
+	if len(id) < 1 || len(id) > 64 {
+		return fmt.Errorf("%w: length must be 1..64", ErrInvalidJobID)
+	}
+	if !isASCIIAlnum(id[0]) {
+		return fmt.Errorf("%w: must start with [a-zA-Z0-9]", ErrInvalidJobID)
+	}
+	for i := 1; i < len(id); i++ {
+		c := id[i]
+		if !isASCIIAlnum(c) && c != '_' && c != '-' {
+			return fmt.Errorf("%w: disallowed character %q", ErrInvalidJobID, c)
+		}
+	}
+	return nil
 }
 
 // ValidatePrinterSlug enforces ^[a-z0-9][a-z0-9_-]{0,47}$ (no "..", no leading "-").
@@ -136,9 +155,10 @@ func ValidateQueueName(name string) error {
 }
 
 // ValidateAdminURL verifies that raw is a clean http:// or https:// URL targeting
-// a safe non-loopback, non-metadata LAN host (rejecting javascript:, file:, data:,
-// userinfo spoofing, loopback/metadata/WAN IPs, numeric/hex IP obfuscation, and
-// control/bidi characters).
+// a safe non-loopback, non-metadata LAN host: either a private RFC1918/ULA IP literal,
+// an mDNS .local hostname, or a single-label LAN hostname (rejecting javascript:, file:,
+// data:, userinfo spoofing, loopback/metadata/WAN IPs, multi-label public Internet
+// domains, numeric/hex IP obfuscation, and control/bidi characters).
 func ValidateAdminURL(raw string) (string, error) {
 	if raw == "" || len(raw) > 2048 {
 		return "", fmt.Errorf("%w: empty or too long", ErrInvalidAdminURL)
@@ -188,11 +208,12 @@ func validateAdminHost(host string) error {
 		return nil
 	}
 
+	hasTrailingDot := strings.HasSuffix(host, ".")
 	lower := strings.ToLower(strings.TrimSuffix(host, "."))
 	if lower == "" || len(lower) > 253 {
 		return fmt.Errorf("%w: invalid hostname", ErrInvalidAdminURL)
 	}
-	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") ||
+	if lower == "localhost" || lower == "localhost.local" || strings.HasSuffix(lower, ".localhost") ||
 		lower == "ip6-localhost" || lower == "ip6-loopback" ||
 		lower == "metadata.google.internal" || lower == "metadata.goog" ||
 		lower == "metadata" || lower == "instance-data" {
@@ -212,11 +233,24 @@ func validateAdminHost(host string) error {
 		}
 	}
 
-	// Block non-canonical IPv4 numeric/octal/hex obfuscations (e.g., 2130706433, 0x7f000001, 0177.0.0.1, 127.1).
-	// WHATWG URL / browsers parse a host as IPv4 when the last label is a decimal/octal/hex number.
-	last := labels[len(labels)-1]
-	if isNumericOrHexLabel(last) {
-		return fmt.Errorf("%w: obfuscated numeric host %q disallowed", ErrInvalidAdminURL, host)
+	// CSO-05: Restrict non-IP hostnames strictly to mDNS .local domains or
+	// single-label LAN hostnames (no dots, no trailing root dot), rejecting all
+	// multi-label public Internet domains (e.g., phishing.example.com, 127.0.0.1.nip.io).
+	if len(labels) == 1 {
+		if hasTrailingDot {
+			return fmt.Errorf("%w: trailing dot disallowed on single-label host %q", ErrInvalidAdminURL, host)
+		}
+		// Block non-canonical IPv4 numeric/octal/hex obfuscations (e.g., 2130706433, 0x7f000001).
+		if isNumericOrHexLabel(labels[0]) {
+			return fmt.Errorf("%w: obfuscated numeric host %q disallowed", ErrInvalidAdminURL, host)
+		}
+		return nil
+	}
+	if labels[len(labels)-1] != "local" {
+		return fmt.Errorf("%w: non-LAN multi-label domain %q disallowed", ErrInvalidAdminURL, host)
+	}
+	if labels[0] == "localhost" {
+		return fmt.Errorf("%w: forbidden host %q", ErrInvalidAdminURL, host)
 	}
 	return nil
 }

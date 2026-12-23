@@ -75,6 +75,9 @@ type JobSink interface {
 	CancelLocalJob(ctx context.Context, slug string, jobID int) error
 }
 
+// MaxIPPCopies is the strict upper bound on IPP copies accepted per job (S7).
+const MaxIPPCopies = 999
+
 // Server implements a PWG 5100.14 IPP Everywhere loopback HTTP server serving
 // immutable /ipp/printers/<slug> queues for Windows, macOS, and Linux inbox drivers.
 type Server struct {
@@ -83,6 +86,14 @@ type Server struct {
 	subs         *SubscriptionStore
 	allowedPorts []int
 	startTime    time.Time
+	maxDocBytes  int64 // optional test override; defaults to MaxIPPDocumentBytes
+}
+
+func (s *Server) maxDocumentBytes() int64 {
+	if s.maxDocBytes > 0 {
+		return s.maxDocBytes
+	}
+	return MaxIPPDocumentBytes
 }
 
 // NewServer constructs a loopback IPP Everywhere server.
@@ -138,7 +149,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enforce 256 MiB total body cap (header + document payload).
-	r.Body = http.MaxBytesReader(w, r.Body, MaxIPPDocumentBytes+MaxIPPHeaderBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, s.maxDocumentBytes()+MaxIPPHeaderBytes)
 
 	reqMsg, err := DecodeMessageBounded(r.Body)
 	if err != nil {
@@ -416,6 +427,10 @@ func (s *Server) handleValidateJob(w http.ResponseWriter, ver goipp.Version, req
 		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorDocumentFormatNotSupported, "unsupported document-format")
 		return
 	}
+	if _, err := extractIncomingJob(req, q.Slug); err != nil {
+		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorAttributesOrValues, err.Error())
+		return
+	}
 	writeIPPResponse(w, NewResponse(ver, goipp.StatusOk, req.RequestID))
 }
 
@@ -428,7 +443,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, ctx context.Context, ver
 		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorNotAcceptingJobs, "printer not accepting jobs")
 		return
 	}
-	incoming := extractIncomingJob(req, q.Slug)
+	incoming, err := extractIncomingJob(req, q.Slug)
+	if err != nil {
+		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorAttributesOrValues, err.Error())
+		return
+	}
 	jobID, err := s.sink.CreateLocalJob(ctx, incoming)
 	if err != nil {
 		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorInternal, err.Error())
@@ -477,7 +496,9 @@ func (s *Server) handleSendDocument(w http.ResponseWriter, ctx context.Context, 
 		return
 	}
 
-	if err := s.sink.SubmitJobDocument(ctx, q.Slug, jobID, docFormat, io.LimitReader(docBody, MaxIPPDocumentBytes)); err != nil {
+	// Pass MaxIPPDocumentBytes+1 so oversized uploads (e.g. 256-257 MiB)
+	// trigger ErrJobTooLarge in the sink instead of silently truncating.
+	if err := s.sink.SubmitJobDocument(ctx, q.Slug, jobID, docFormat, io.LimitReader(docBody, s.maxDocumentBytes()+1)); err != nil {
 		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorInternal, err.Error())
 		return
 	}
@@ -514,7 +535,11 @@ func (s *Server) handlePrintJob(w http.ResponseWriter, ctx context.Context, ver 
 		return
 	}
 
-	incoming := extractIncomingJob(req, q.Slug)
+	incoming, err := extractIncomingJob(req, q.Slug)
+	if err != nil {
+		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorAttributesOrValues, err.Error())
+		return
+	}
 	if incoming.DocumentFormat == "" {
 		incoming.DocumentFormat = "image/pwg-raster"
 	}
@@ -528,7 +553,9 @@ func (s *Server) handlePrintJob(w http.ResponseWriter, ctx context.Context, ver 
 		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorInternal, err.Error())
 		return
 	}
-	if err := s.sink.SubmitJobDocument(ctx, q.Slug, jobID, incoming.DocumentFormat, io.LimitReader(docBody, MaxIPPDocumentBytes)); err != nil {
+	// Pass MaxIPPDocumentBytes+1 so oversized uploads (e.g. 256-257 MiB)
+	// trigger ErrJobTooLarge in the sink instead of silently truncating.
+	if err := s.sink.SubmitJobDocument(ctx, q.Slug, jobID, incoming.DocumentFormat, io.LimitReader(docBody, s.maxDocumentBytes()+1)); err != nil {
 		writeIPPError(w, ver, req.RequestID, goipp.StatusErrorInternal, err.Error())
 		return
 	}
@@ -726,7 +753,7 @@ func (s *Server) handleCancelSubscription(w http.ResponseWriter, ver goipp.Versi
 	writeIPPResponse(w, NewResponse(ver, goipp.StatusOk, req.RequestID))
 }
 
-func extractIncomingJob(req *goipp.Message, slug string) IncomingJob {
+func extractIncomingJob(req *goipp.Message, slug string) (IncomingJob, error) {
 	jobName, _ := GetString(req.Operation, "job-name")
 	user, _ := GetString(req.Operation, "requesting-user-name")
 	docFormat, _ := GetString(req.Operation, "document-format")
@@ -734,9 +761,17 @@ func extractIncomingJob(req *goipp.Message, slug string) IncomingJob {
 	colorMode, _ := GetString(req.Job, "print-color-mode")
 	sides, _ := GetString(req.Job, "sides")
 	nup, _ := GetInt(req.Job, "number-up")
-	copies, _ := GetInt(req.Job, "copies")
 	media, _ := GetString(req.Job, "media")
 	quality, _ := GetInt(req.Job, "print-quality")
+
+	copies := 1
+	if attr, ok := FindAttr(req.Job, "copies"); ok {
+		n, isInt := GetInt(req.Job, "copies")
+		if !isInt || len(attr.Values) != 1 || n < 1 || n > MaxIPPCopies {
+			return IncomingJob{}, fmt.Errorf("copies must be an integer between 1 and %d", MaxIPPCopies)
+		}
+		copies = n
+	}
 
 	// Extract page-ranges if provided as 1setOf rangeOfInteger.
 	var pageRanges string
@@ -754,9 +789,6 @@ func extractIncomingJob(req *goipp.Message, slug string) IncomingJob {
 		pageRanges = strings.Join(parts, ",")
 	}
 
-	if copies <= 0 {
-		copies = 1
-	}
 	if nup <= 0 {
 		nup = 1
 	}
@@ -776,7 +808,7 @@ func extractIncomingJob(req *goipp.Message, slug string) IncomingJob {
 		Media:              media,
 		PrintQuality:       quality,
 		PageRanges:         pageRanges,
-	}
+	}, nil
 }
 
 func addLocalJobAttrs(attrs *goipp.Attributes, printerURI string, j LocalJobStatus) {

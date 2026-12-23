@@ -2,8 +2,10 @@ package raster
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
+	"time"
 )
 
 // PCL 5e / PJL framing sequences.
@@ -93,6 +95,13 @@ func DecodeTIFFPackBits(src []byte, expectedLen int) ([]byte, error) {
 // EncodePCL5e encodes pages as a PJL-wrapped PCL 5e 1-bit Mode-2 TIFF raster stream
 // for legacy RAW TCP 9100 and LPR/LPD 515 monochrome/color laser printers.
 func EncodePCL5e(w io.Writer, pages []PageCanvas, opts JobOptions) error {
+	return encodePCL5eCtx(context.Background(), w, pages, opts, 0)
+}
+
+func encodePCL5eCtx(ctx context.Context, w io.Writer, pages []PageCanvas, opts JobOptions, pageTimeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(pages) == 0 {
 		return fmt.Errorf("%w: no pages to encode", ErrCorruptStream)
 	}
@@ -164,41 +173,55 @@ func EncodePCL5e(w io.Writer, pages []PageCanvas, opts JobOptions) error {
 	var compBuf []byte
 
 	for _, page := range pages {
-		if page.Image == nil {
-			return fmt.Errorf("%w: nil page image", ErrCorruptStream)
-		}
-		b := page.Image.Bounds()
-		width, height := b.Dx(), b.Dy()
-		if err := ValidateDimensions(width, height, dpi); err != nil {
-			return err
-		}
-
-		// Convert to 1-bit B&W and pack subtractive (bit 1 = black toner/ink).
-		bwImg := ToBiLevel(page.Image, opts.DitherMode)
-		bytesPerLine := (width + 7) / 8
-		if cap(rowBuf) < bytesPerLine {
-			rowBuf = make([]byte, bytesPerLine)
-		} else {
-			rowBuf = rowBuf[:bytesPerLine]
-		}
-
-		// Cursor to (0,0), Start Raster Graphics, Compression Mode 2 (TIFF PackBits).
-		if _, err := fmt.Fprintf(bw, "\x1b*p0x0Y%s%s", PCLStartRaster, PCLMode2TIFF); err != nil {
-			return err
-		}
-
-		for y := 0; y < height; y++ {
-			PackBiLevelRowSubtractive(bwImg, y, rowBuf)
-			compBuf = EncodeTIFFPackBits(compBuf[:0], rowBuf)
-			if _, err := fmt.Fprintf(bw, "\x1b*b%dW", len(compBuf)); err != nil {
+		err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+			if page.Image == nil {
+				return fmt.Errorf("%w: nil page image", ErrCorruptStream)
+			}
+			b := page.Image.Bounds()
+			width, height := b.Dx(), b.Dy()
+			if err := ValidateDimensions(width, height, dpi); err != nil {
 				return err
 			}
-			if _, err := bw.Write(compBuf); err != nil {
+
+			// Convert to 1-bit B&W and pack subtractive (bit 1 = black toner/ink).
+			bwImg, err := toBiLevelCtx(pctx, page.Image, opts.DitherMode)
+			if err != nil {
 				return err
 			}
-		}
+			bytesPerLine := (width + 7) / 8
+			if cap(rowBuf) < bytesPerLine {
+				rowBuf = make([]byte, bytesPerLine)
+			} else {
+				rowBuf = rowBuf[:bytesPerLine]
+			}
 
-		if _, err := bw.WriteString(PCLEndRaster + PCLFormFeed); err != nil {
+			// Cursor to (0,0), Start Raster Graphics, Compression Mode 2 (TIFF PackBits).
+			if _, err := fmt.Fprintf(bw, "\x1b*p0x0Y%s%s", PCLStartRaster, PCLMode2TIFF); err != nil {
+				return err
+			}
+
+			for y := 0; y < height; y++ {
+				if y&63 == 0 {
+					if err := pctx.Err(); err != nil {
+						return err
+					}
+				}
+				PackBiLevelRowSubtractive(bwImg, y, rowBuf)
+				compBuf = EncodeTIFFPackBits(compBuf[:0], rowBuf)
+				if _, err := fmt.Fprintf(bw, "\x1b*b%dW", len(compBuf)); err != nil {
+					return err
+				}
+				if _, err := bw.Write(compBuf); err != nil {
+					return err
+				}
+			}
+
+			if _, err := bw.WriteString(PCLEndRaster + PCLFormFeed); err != nil {
+				return err
+			}
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 	}

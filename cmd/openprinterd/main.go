@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -72,12 +73,9 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func slicesContainsJSONFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--json" || a == "-json" || a == "--json=true" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(args, func(a string) bool {
+		return a == "--json" || a == "-json" || a == "--json=true"
+	})
 }
 
 const rootUsageText = `OpenPrinterDriver — Driverless, Self-Healing Local Print Daemon & Native UI

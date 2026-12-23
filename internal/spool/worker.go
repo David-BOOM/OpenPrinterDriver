@@ -2,17 +2,19 @@ package spool
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"crypto/rand"
+	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
+	"log/slog"
+	"math/rand/v2"
 	"net"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +33,20 @@ import (
 // Compile-time assertion that Manager implements ipp.JobSink directly so the
 // loopback IPP Everywhere server spools incoming OS jobs cleanly into the WAL.
 var _ ipp.JobSink = (*Manager)(nil)
+
+// Hard spool queue & pending-local admission caps (PLAN.md §3 Control S7).
+const (
+	MaxActiveJobs       = 16               // Maximum concurrent non-terminal jobs
+	MaxPendingLocalJobs = 64               // Maximum unsubmitted local IPP Create-Job slots
+	PendingLocalJobTTL  = 10 * time.Minute // Eviction TTL for abandoned Create-Job slots
+)
+
+// Typed spool admission errors.
+var (
+	ErrTooManyActiveJobs       = errors.New("spool: too many active jobs")
+	ErrTooManyPendingLocalJobs = errors.New("spool: too many pending local jobs")
+	ErrInvalidCopies           = errors.New("spool: invalid copies")
+)
 
 // JobState represents the lifecycle state of a spooled print job.
 type JobState string
@@ -240,6 +256,7 @@ type Manager struct {
 	workers         map[string]*printerWorker
 	activeCancels   map[string]context.CancelFunc
 	activeEndpoints map[string]identity.Endpoint
+	finalizing      map[string]struct{}
 	subscribers     map[int]func(Job)
 	nextSubID       int
 }
@@ -282,6 +299,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		workers:         make(map[string]*printerWorker),
 		activeCancels:   make(map[string]context.CancelFunc),
 		activeEndpoints: make(map[string]identity.Endpoint),
+		finalizing:      make(map[string]struct{}),
 		subscribers:     make(map[int]func(Job)),
 	}
 	if opts.OnEvent != nil {
@@ -366,11 +384,11 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 
 	// Resume unfinished non-paused jobs in chronological order.
-	sort.Slice(toResume, func(i, k int) bool {
-		if !toResume[i].CreatedAt.Equal(toResume[k].CreatedAt) {
-			return toResume[i].CreatedAt.Before(toResume[k].CreatedAt)
+	slices.SortFunc(toResume, func(a, b *Job) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return toResume[i].ID < toResume[k].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	for _, j := range toResume {
 		m.enqueueOnPrinter(j.PrinterID, j.ID)
@@ -425,15 +443,22 @@ func (m *Manager) Submit(
 	if strings.TrimSpace(printerID) == "" {
 		return nil, errors.New("spool: printerID is required")
 	}
+	if err := validateCopies(opts.Copies); err != nil {
+		return nil, err
+	}
 	if _, ok := m.opts.Store.Get(printerID); !ok {
 		return nil, fmt.Errorf("spool: unknown printer %q", printerID)
 	}
 
 	m.mu.RLock()
 	closed := m.closed
+	activeCount := m.activeJobCountLocked()
 	m.mu.RUnlock()
 	if closed {
 		return nil, errors.New("spool: manager is closed")
+	}
+	if activeCount >= MaxActiveJobs {
+		return nil, fmt.Errorf("%w (limit %d)", ErrTooManyActiveJobs, MaxActiveJobs)
 	}
 
 	jobID := generateJobID()
@@ -454,6 +479,11 @@ func (m *Manager) Submit(
 		m.mu.Unlock()
 		_ = m.payloads.WipeJob(jobID)
 		return nil, errors.New("spool: manager is closed")
+	}
+	if m.activeJobCountLocked() >= MaxActiveJobs {
+		m.mu.Unlock()
+		_ = m.payloads.WipeJob(jobID)
+		return nil, fmt.Errorf("%w (limit %d)", ErrTooManyActiveJobs, MaxActiveJobs)
 	}
 	localNum := m.nextLocalJobNum
 	m.nextLocalJobNum++
@@ -515,6 +545,10 @@ func (m *Manager) Cancel(ctx context.Context, jobID string) error {
 		m.mu.Unlock()
 		return nil
 	}
+	if _, fin := m.finalizing[jobID]; fin {
+		m.mu.Unlock()
+		return nil
+	}
 	printerID := j.PrinterID
 	remoteJobID := j.RemoteJobID
 	cancelFn := m.activeCancels[jobID]
@@ -557,10 +591,12 @@ func (m *Manager) sendRemoteCancel(printerID string, remoteJobID int, activeEp i
 	if !ok {
 		return
 	}
+	pinned := strings.TrimSpace(rec.PinnedSPKI) != ""
 	ep := activeEp
-	if !hasActiveEp || (ep.Transport != identity.TransportIPPS && ep.Transport != identity.TransportIPP) {
+	validActive := hasActiveEp && (ep.Transport == identity.TransportIPPS || (!pinned && ep.Transport == identity.TransportIPP))
+	if !validActive {
 		found := false
-		for _, cand := range rec.RankedEndpoints() {
+		for _, cand := range allowedEndpointsForRecord(rec) {
 			if cand.Transport == identity.TransportIPPS || cand.Transport == identity.TransportIPP {
 				ep = cand
 				found = true
@@ -715,8 +751,11 @@ func (m *Manager) RetrustCertAndResume(ctx context.Context, printerID, expectedS
 	}
 	m.mu.Unlock()
 
-	sort.Slice(resumed, func(i, k int) bool {
-		return resumed[i].CreatedAt.Before(resumed[k].CreatedAt)
+	slices.SortFunc(resumed, func(a, b Job) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
 	})
 	for _, snap := range resumed {
 		_ = m.wal.Append(WALRecord{
@@ -785,11 +824,11 @@ func (m *Manager) ListJobs(printerID string) []Job {
 	}
 	m.mu.RUnlock()
 
-	sort.Slice(out, func(i, k int) bool {
-		if !out[i].CreatedAt.Equal(out[k].CreatedAt) {
-			return out[i].CreatedAt.Before(out[k].CreatedAt)
+	slices.SortFunc(out, func(a, b Job) int {
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
-		return out[i].ID < out[k].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 	return out
 }
@@ -848,15 +887,26 @@ func (m *Manager) CreateLocalJob(ctx context.Context, incoming ipp.IncomingJob) 
 	if ctx != nil && ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
+	if err := validateCopies(incoming.Copies); err != nil {
+		return 0, err
+	}
 	rec, ok := m.resolvePrinterBySlug(incoming.PrinterSlug)
 	if !ok {
 		return 0, fmt.Errorf("spool: unknown printer slug %q", incoming.PrinterSlug)
 	}
 
+	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return 0, errors.New("spool: manager is closed")
+	}
+	m.sweepPendingLocalLocked(now)
+	if m.activeJobCountLocked() >= MaxActiveJobs {
+		return 0, fmt.Errorf("%w (limit %d)", ErrTooManyActiveJobs, MaxActiveJobs)
+	}
+	if len(m.pendingLocal) >= MaxPendingLocalJobs {
+		return 0, fmt.Errorf("%w (limit %d)", ErrTooManyPendingLocalJobs, MaxPendingLocalJobs)
 	}
 
 	localNum := m.nextLocalJobNum
@@ -868,7 +918,7 @@ func (m *Manager) CreateLocalJob(ctx context.Context, incoming ipp.IncomingJob) 
 		slug:        incoming.PrinterSlug,
 		localJobNum: localNum,
 		incoming:    incoming,
-		createdAt:   time.Now().UTC(),
+		createdAt:   now,
 	}
 	return localNum, nil
 }
@@ -879,14 +929,24 @@ func (m *Manager) SubmitJobDocument(ctx context.Context, slug string, localJobID
 		return ctx.Err()
 	}
 
+	now := time.Now().UTC()
 	m.mu.Lock()
+	m.sweepPendingLocalLocked(now)
 	pend, ok := m.pendingLocal[localJobID]
 	if ok {
 		delete(m.pendingLocal, localJobID)
 	}
+	closed := m.closed
+	activeCount := m.activeJobCountLocked()
 	m.mu.Unlock()
 	if !ok {
 		return ErrJobNotFound
+	}
+	if closed {
+		return errors.New("spool: manager is closed")
+	}
+	if activeCount >= MaxActiveJobs {
+		return fmt.Errorf("%w (limit %d)", ErrTooManyActiveJobs, MaxActiveJobs)
 	}
 
 	if docFormat == "" {
@@ -900,17 +960,25 @@ func (m *Manager) SubmitJobDocument(ctx context.Context, slug string, localJobID
 		jobName = fmt.Sprintf("Print Job #%d", localJobID)
 	}
 	opts := incomingJobToRasterOptions(pend.incoming)
+	if err := validateCopies(opts.Copies); err != nil {
+		return err
+	}
 
 	if _, _, err := m.payloads.WriteJob(pend.jobID, body); err != nil {
 		return err
 	}
 
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		_ = m.payloads.WipeJob(pend.jobID)
 		return errors.New("spool: manager is closed")
+	}
+	if m.activeJobCountLocked() >= MaxActiveJobs {
+		m.mu.Unlock()
+		_ = m.payloads.WipeJob(pend.jobID)
+		return fmt.Errorf("%w (limit %d)", ErrTooManyActiveJobs, MaxActiveJobs)
 	}
 	job := &Job{
 		ID:            pend.jobID,
@@ -961,7 +1029,7 @@ func (m *Manager) GetLocalJob(_ context.Context, slug string, localJobID int) (*
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	if pend, ok := m.pendingLocal[localJobID]; ok {
+	if pend, ok := m.pendingLocal[localJobID]; ok && time.Since(pend.createdAt) < PendingLocalJobTTL {
 		return &ipp.LocalJobStatus{
 			JobID:        localJobID,
 			PrinterSlug:  pend.slug,
@@ -1016,8 +1084,8 @@ func (m *Manager) ListLocalJobs(_ context.Context, slug string, whichJobs string
 	}
 	m.mu.RUnlock()
 
-	sort.Slice(out, func(i, k int) bool {
-		return out[i].JobID < out[k].JobID
+	slices.SortFunc(out, func(a, b ipp.LocalJobStatus) int {
+		return cmp.Compare(a.JobID, b.JobID)
 	})
 	return out, nil
 }
@@ -1160,8 +1228,24 @@ func (m *Manager) runPrinterWorker(ctx context.Context, pw *printerWorker) {
 		if ctx.Err() != nil {
 			return
 		}
-		m.executeJob(ctx, pw, jobID)
+		m.executeJobSafe(ctx, pw, jobID)
 	}
+}
+
+func (m *Manager) executeJobSafe(ctx context.Context, pw *printerWorker, jobID string) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("spool worker recovered from job panic",
+				"printer_id", pw.printerID,
+				"job_id", jobID,
+				"panic", fmt.Sprint(r),
+				"stack", string(debug.Stack()),
+			)
+			m.finalizeFailed(jobID, fmt.Sprintf("Internal error while processing job: %v", r))
+			_ = m.payloads.WipeJob(jobID)
+		}
+	}()
+	m.executeJob(ctx, pw, jobID)
 }
 
 func (m *Manager) runHelloListener(ctx context.Context, ch <-chan identity.Observation) {
@@ -1351,7 +1435,7 @@ func (m *Manager) runPreflight(
 		return identity.Endpoint{}, identity.PrinterRecord{}, preflightStop
 	}
 
-	endpoints := rec.RankedEndpoints()
+	endpoints := allowedEndpointsForRecord(rec)
 	var lastErr error
 
 	for _, ep := range endpoints {
@@ -1395,13 +1479,12 @@ func (m *Manager) runPreflight(
 				continue
 			}
 
-			// Pre-flight UUID verification: abort immediately on DHCP IP collision (Chaos 2)!
-			if rec.Identity.UUID != "" && st.PrinterUUID != "" {
-				if identity.NormalizeUUID(rec.Identity.UUID) != identity.NormalizeUUID(st.PrinterUUID) {
-					_ = m.opts.Store.MarkEndpointFailure(printerID, ep, time.Now().UTC())
-					lastErr = fmt.Errorf("%w: expected %s, got %s", transport.ErrPrinterUUIDMismatch, rec.Identity.UUID, st.PrinterUUID)
-					continue
-				}
+			// Pre-flight UUID verification: abort immediately on DHCP IP collision (Chaos 2)
+			// or unexpected printer-uuid omission (DiD #9)!
+			if uuidErr := checkPreflightUUID(rec, st); uuidErr != nil {
+				_ = m.opts.Store.MarkEndpointFailure(printerID, ep, time.Now().UTC())
+				lastErr = uuidErr
+				continue
 			}
 
 			// Endpoint verified! Persist learned metadata (first-seen SPKI, IPP 1.1 quirk, capabilities).
@@ -1524,7 +1607,11 @@ func (m *Manager) hasFreshUntriedEndpoint(before identity.PrinterRecord, printer
 	for _, ep := range before.Endpoints {
 		oldURIs[ep.URI()] = struct{}{}
 	}
+	pinned := strings.TrimSpace(after.PinnedSPKI) != ""
 	for _, ep := range after.Endpoints {
+		if pinned && ep.Transport != identity.TransportIPPS {
+			continue
+		}
 		if _, existed := oldURIs[ep.URI()]; !existed && ep.FailureCount == 0 {
 			return true
 		}
@@ -1703,6 +1790,12 @@ func (m *Manager) transmitAndMonitor(
 	docFormat string,
 	payload []byte,
 ) transmitOutcome {
+	// Defense-in-depth CSO-01 guard: never transmit over plaintext when IPPS pin is set.
+	if strings.TrimSpace(rec.PinnedSPKI) != "" && ep.Transport != identity.TransportIPPS {
+		m.finalizeFailed(jobID, "Refused non-IPPS transmission for TLS-pinned printer")
+		return transmitStop
+	}
+
 	switch ep.Transport {
 	case identity.TransportIPPS, identity.TransportIPP:
 		return m.transmitIPP(jobCtx, pw, jobID, rec, ep, ippReq, docFormat, payload)
@@ -2149,7 +2242,7 @@ func (m *Manager) locateEndpointForReconcile(
 		return identity.Endpoint{}, identity.PrinterRecord{}, preflightStop
 	}
 
-	for _, ep := range rec.RankedEndpoints() {
+	for _, ep := range allowedEndpointsForRecord(rec) {
 		if ep.Transport != identity.TransportIPPS && ep.Transport != identity.TransportIPP {
 			continue
 		}
@@ -2176,8 +2269,7 @@ func (m *Manager) locateEndpointForReconcile(
 			_ = m.opts.Store.MarkEndpointFailure(printerID, ep, time.Now().UTC())
 			continue
 		}
-		if rec.Identity.UUID != "" && st.PrinterUUID != "" &&
-			identity.NormalizeUUID(rec.Identity.UUID) != identity.NormalizeUUID(st.PrinterUUID) {
+		if checkPreflightUUID(rec, st) != nil {
 			_ = m.opts.Store.MarkEndpointFailure(printerID, ep, time.Now().UTC())
 			continue
 		}
@@ -2219,6 +2311,10 @@ func (m *Manager) transitionState(jobID string, state JobState, msg string, retr
 	m.mu.Lock()
 	j, ok := m.jobs[jobID]
 	if !ok || j.State.IsTerminal() {
+		m.mu.Unlock()
+		return
+	}
+	if _, fin := m.finalizing[jobID]; fin {
 		m.mu.Unlock()
 		return
 	}
@@ -2315,6 +2411,10 @@ func (m *Manager) pauseManualDuplexPass1(jobID string, mode raster.DuplexMode, r
 		m.mu.Unlock()
 		return
 	}
+	if _, fin := m.finalizing[jobID]; fin {
+		m.mu.Unlock()
+		return
+	}
 	j.ManualDuplexPass1Done = true
 	j.ManualDuplexRemoveLastOdd = removeLastOdd
 	j.RemoteJobID = 0
@@ -2361,13 +2461,49 @@ func (m *Manager) finalizeTerminal(jobID string, state JobState, impressions int
 		_ = m.payloads.WipeJob(jobID)
 		return
 	}
+	if _, fin := m.finalizing[jobID]; fin {
+		m.mu.Unlock()
+		return
+	}
+	m.finalizing[jobID] = struct{}{}
+	impr := j.ImpressionsCompleted
+	if impressions > 0 {
+		impr = impressions
+	}
+	totalPages := j.TotalPages
+	printerID := j.PrinterID
+	m.mu.Unlock()
+
+	// Persist terminal WAL record and perform cryptographic erasure BEFORE
+	// exposing the terminal state to callers (GetJob/ListJobs/emit) so no
+	// observer can ever see a completed/canceled/failed job with lingering
+	// .enc/.key files on disk (F7/F10).
+	_ = m.wal.Append(WALRecord{
+		Timestamp:     now,
+		Type:          WALEventJobFinalized,
+		JobID:         jobID,
+		State:         state,
+		Impressions:   impr,
+		TotalPages:    totalPages,
+		StatusMessage: msg,
+	})
+
+	// Cryptographic erasure: zeroize RAM DEK + remove .key and .enc immediately (F7/F10).
+	_ = m.payloads.WipeJob(jobID)
+
+	m.mu.Lock()
+	delete(m.finalizing, jobID)
+	j, ok = m.jobs[jobID]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
 	j.State = state
 	j.StatusMessage = msg
 	if impressions > 0 {
 		j.ImpressionsCompleted = impressions
 	}
 	j.UpdatedAt = now
-	printerID := j.PrinterID
 	snap := j.Clone()
 	delete(m.activeEndpoints, jobID)
 
@@ -2379,19 +2515,6 @@ func (m *Manager) finalizeTerminal(jobID string, state JobState, impressions int
 		}
 	}
 	m.mu.Unlock()
-
-	_ = m.wal.Append(WALRecord{
-		Timestamp:     now,
-		Type:          WALEventJobFinalized,
-		JobID:         jobID,
-		State:         state,
-		Impressions:   snap.ImpressionsCompleted,
-		TotalPages:    snap.TotalPages,
-		StatusMessage: msg,
-	})
-
-	// Cryptographic erasure: zeroize RAM DEK + remove .key and .enc immediately (F7/F10).
-	_ = m.payloads.WipeJob(jobID)
 
 	// Automatically compact WAL when active queue empties.
 	if !anyActive {
@@ -2470,18 +2593,70 @@ func (m *Manager) computeBackoff(retryCount int) time.Duration {
 	if m.opts.BackoffJitter <= 0 || base <= 0 {
 		return base
 	}
-	// Apply +/- BackoffJitter using crypto/rand without global math/rand locking.
-	const scale = 1000
-	nBig, err := rand.Int(rand.Reader, big.NewInt(2*scale+1))
-	if err != nil {
-		return base
-	}
-	frac := (float64(nBig.Int64()) - scale) / scale // [-1.0, +1.0]
+	// Apply +/- BackoffJitter using math/rand/v2.
+	frac := rand.Float64()*2 - 1 // [-1.0, +1.0)
 	adjusted := float64(base) * (1.0 + frac*m.opts.BackoffJitter)
 	if adjusted < float64(time.Millisecond) {
 		return time.Millisecond
 	}
 	return time.Duration(adjusted)
+}
+
+func (m *Manager) activeJobCountLocked() int {
+	count := 0
+	for _, j := range m.jobs {
+		if !j.State.IsTerminal() {
+			count++
+		}
+	}
+	return count
+}
+
+func (m *Manager) sweepPendingLocalLocked(now time.Time) {
+	for id, pend := range m.pendingLocal {
+		if now.Sub(pend.createdAt) >= PendingLocalJobTTL {
+			delete(m.pendingLocal, id)
+		}
+	}
+}
+
+func validateCopies(copies int) error {
+	if copies < 1 || copies > raster.MaxCopiesPerJob {
+		return fmt.Errorf("%w (%w): %d (allowed 1..%d)", ErrInvalidCopies, raster.ErrInvalidCopies, copies, raster.MaxCopiesPerJob)
+	}
+	return nil
+}
+
+// allowedEndpointsForRecord returns ranked endpoints for rec, strictly filtering
+// out all non-IPPS transports whenever TLS SPKI pinning is active (CSO-01 / S9).
+func allowedEndpointsForRecord(rec identity.PrinterRecord) []identity.Endpoint {
+	ranked := rec.RankedEndpoints()
+	if strings.TrimSpace(rec.PinnedSPKI) == "" {
+		return ranked
+	}
+	filtered := make([]identity.Endpoint, 0, len(ranked))
+	for _, ep := range ranked {
+		if ep.Transport == identity.TransportIPPS {
+			filtered = append(filtered, ep)
+		}
+	}
+	return filtered
+}
+
+func checkPreflightUUID(rec identity.PrinterRecord, st *ipp.PrinterStatus) error {
+	if rec.Identity.UUID == "" {
+		return nil
+	}
+	if st.PrinterUUID == "" {
+		if rec.Quirks.ForceIPP11 && st.IPPVersion == goipp.MakeVersion(1, 1) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected %s, endpoint omitted printer-uuid", transport.ErrPrinterUUIDMismatch, rec.Identity.UUID)
+	}
+	if identity.NormalizeUUID(rec.Identity.UUID) != identity.NormalizeUUID(st.PrinterUUID) {
+		return fmt.Errorf("%w: expected %s, got %s", transport.ErrPrinterUUIDMismatch, rec.Identity.UUID, st.PrinterUUID)
+	}
+	return nil
 }
 
 func (m *Manager) emit(snap Job) {
@@ -2515,7 +2690,7 @@ func supportsBlack1(caps identity.Capabilities) bool {
 
 func generateJobID() string {
 	var b [12]byte
-	_, _ = rand.Read(b[:])
+	_, _ = crand.Read(b[:])
 	return "job_" + hex.EncodeToString(b[:])
 }
 

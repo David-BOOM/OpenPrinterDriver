@@ -4,38 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/David-BOOM/OpenPrinterDriver/internal/identity"
 )
-
-// LookupMACByIP resolves an IP address to its normalized lowercase MAC address
-// ("aa:bb:cc:dd:ee:ff") from the local OS ARP/NDP neighbor cache.
-func LookupMACByIP(ip netip.Addr) (string, bool) {
-	if !ip.IsValid() {
-		return "", false
-	}
-	target := ip.WithZone("").Unmap()
-	table, err := SnapshotARPTable()
-	if err != nil {
-		return "", false
-	}
-	// Deterministic lookup order across normalized MAC keys.
-	macs := make([]string, 0, len(table))
-	for mac := range table {
-		macs = append(macs, mac)
-	}
-	sort.Strings(macs)
-	for _, mac := range macs {
-		for _, addr := range table[mac] {
-			if addr.WithZone("").Unmap() == target {
-				return mac, true
-			}
-		}
-	}
-	return "", false
-}
 
 // LookupIPByMAC returns all IP addresses currently mapped to mac in the OS
 // ARP/NDP neighbor cache (used as fast Stage 1 DHCP relocation in <5 ms).
@@ -171,9 +144,7 @@ func addARPAddr(m map[string][]netip.Addr, mac string, addr netip.Addr) {
 
 func sortARPMap(m map[string][]netip.Addr) {
 	for mac, addrs := range m {
-		sort.Slice(addrs, func(i, j int) bool {
-			return addrs[i].Compare(addrs[j]) < 0
-		})
+		slices.SortFunc(addrs, netip.Addr.Compare)
 		m[mac] = addrs
 	}
 }

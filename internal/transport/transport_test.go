@@ -244,7 +244,7 @@ func TestSendRAW9100LoopbackWithPJLAndHalfClose(t *testing.T) {
 	}
 	got := string(<-receivedCh)
 	if !strings.HasPrefix(got, raster.PJLUniversalExit+`@PJL JOB NAME="LaserTestJob"`) {
-		t.Errorf("unexpected PJL header: %q", got[:minInt(len(got), 64)])
+		t.Errorf("unexpected PJL header: %q", got[:min(len(got), 64)])
 	}
 	if !strings.Contains(got, string(payload)) || !strings.HasSuffix(got, "@PJL EOJ\r\n"+raster.PJLUniversalExit) {
 		t.Errorf("missing payload or PJL EOJ trailer")
@@ -386,9 +386,117 @@ func TestSendLPR515RFC1179ACKSequenceAndRejection(t *testing.T) {
 	}
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
+func TestSenderPreflightOmittedUUIDFailsClosed(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		forceIPP11  bool
+		receivedDoc []byte
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, err := ipp.DecodeMessageBounded(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		legacy := forceIPP11
+		mu.Unlock()
+
+		if legacy && req.Version == goipp.MakeVersion(2, 0) {
+			resp := ipp.NewResponse(goipp.MakeVersion(1, 1), goipp.StatusErrorVersionNotSupported, req.RequestID)
+			b, _ := resp.EncodeBytes()
+			w.Header().Set("Content-Type", goipp.ContentType)
+			_, _ = w.Write(b)
+			return
+		}
+
+		switch goipp.Op(req.Code) {
+		case goipp.OpGetPrinterAttributes:
+			// Deliberately OMIT printer-uuid!
+			resp := ipp.NewResponse(req.Version, goipp.StatusOk, req.RequestID)
+			resp.Printer.Add(goipp.MakeAttribute("printer-state", goipp.TagEnum, goipp.Integer(3)))
+			b, _ := resp.EncodeBytes()
+			w.Header().Set("Content-Type", goipp.ContentType)
+			_, _ = w.Write(b)
+		case goipp.OpCreateJob:
+			resp := ipp.NewResponse(req.Version, goipp.StatusErrorOperationNotSupported, req.RequestID)
+			b, _ := resp.EncodeBytes()
+			w.Header().Set("Content-Type", goipp.ContentType)
+			_, _ = w.Write(b)
+		case goipp.OpPrintJob:
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			receivedDoc = body
+			mu.Unlock()
+			resp := ipp.NewResponse(req.Version, goipp.StatusOk, req.RequestID)
+			resp.Job.Add(goipp.MakeAttribute("job-id", goipp.TagInteger, goipp.Integer(21)))
+			b, _ := resp.EncodeBytes()
+			w.Header().Set("Content-Type", goipp.ContentType)
+			_, _ = w.Write(b)
+		}
+	}))
+	defer ts.Close()
+
+	parsed, _ := url.Parse(ts.URL)
+	host, portStr, _ := net.SplitHostPort(parsed.Host)
+	port, _ := strconv.Atoi(portStr)
+	ep := identity.Endpoint{Transport: identity.TransportIPP, Host: host, Port: uint16(port), ResourcePath: "ipp/print"}
+	sender := NewSender(nil, true)
+	payload := []byte("CONFIDENTIAL-TAX-RETURN")
+
+	// 1. Paired printer has known UUID; remote IPP 2.0 omits printer-uuid -> MUST fail closed!
+	rec := identity.PrinterRecord{
+		Identity: identity.PrinterIdentity{UUID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
 	}
-	return b
+	if _, err := sender.Send(context.Background(), SendRequest{
+		Printer:        rec,
+		Endpoint:       ep,
+		DocumentFormat: raster.FormatPWGRaster,
+		Body:           bytes.NewReader(payload),
+		ContentLength:  int64(len(payload)),
+	}); !errors.Is(err, ErrPrinterUUIDMismatch) {
+		t.Fatalf("DiD #9 regression (IPP 2.0 omitted UUID): err = %v, want ErrPrinterUUIDMismatch", err)
+	}
+	mu.Lock()
+	if len(receivedDoc) != 0 {
+		t.Fatalf("leaked %d bytes when IPP 2.0 endpoint omitted printer-uuid!", len(receivedDoc))
+	}
+	// 2. Spoofed IPP 1.1 downgrade + omitted printer-uuid on non-legacy printer -> MUST ALSO fail closed!
+	forceIPP11 = true
+	mu.Unlock()
+
+	if _, err := sender.Send(context.Background(), SendRequest{
+		Printer:        rec,
+		Endpoint:       ep,
+		DocumentFormat: raster.FormatPWGRaster,
+		Body:           bytes.NewReader(payload),
+		ContentLength:  int64(len(payload)),
+	}); !errors.Is(err, ErrPrinterUUIDMismatch) {
+		t.Fatalf("DiD #9 regression (downgraded IPP 1.1 omitted UUID): err = %v, want ErrPrinterUUIDMismatch", err)
+	}
+	mu.Lock()
+	if len(receivedDoc) != 0 {
+		t.Fatalf("leaked %d bytes on spoofed IPP 1.1 downgrade omitting printer-uuid!", len(receivedDoc))
+	}
+	mu.Unlock()
+
+	// 3. Explicit legacy IPP 1.1 quirk (ForceIPP11=true) remains compatible when printer omits printer-uuid.
+	recLegacy := identity.PrinterRecord{
+		Identity: identity.PrinterIdentity{UUID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
+		Quirks:   identity.QuirkProfile{ForceIPP11: true},
+	}
+	res, err := sender.Send(context.Background(), SendRequest{
+		Printer:        recLegacy,
+		Endpoint:       ep,
+		DocumentFormat: raster.FormatPWGRaster,
+		Body:           bytes.NewReader(payload),
+		ContentLength:  int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("explicit ForceIPP11 legacy printer failed: %v", err)
+	}
+	if res.RemoteJobID != 21 || res.UsedIPPVersion != "1.1" {
+		t.Errorf("legacy SendResult = %+v, want RemoteJobID=21 UsedIPPVersion=1.1", res)
+	}
 }

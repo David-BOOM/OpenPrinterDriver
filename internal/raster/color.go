@@ -1,6 +1,9 @@
 package raster
 
-import "image"
+import (
+	"context"
+	"image"
+)
 
 // bayer4x4 is the standard 4x4 Bayer ordered dithering threshold matrix (0..15).
 var bayer4x4 = [4][4]int{
@@ -36,11 +39,24 @@ func bt709Luminance(r, g, b uint8) uint8 {
 // ToGrayscale converts an NRGBA image to 8-bit grayscale using ITU-R BT.709
 // luminance after compositing any alpha channel over pure white.
 func ToGrayscale(src *image.NRGBA) *image.Gray {
+	dst, _ := toGrayscaleCtx(context.Background(), src)
+	return dst
+}
+
+func toGrayscaleCtx(ctx context.Context, src *image.NRGBA) (*image.Gray, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewGray(image.Rect(0, 0, w, h))
 
 	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		sRow := src.Pix[y*src.Stride:]
 		dRow := dst.Pix[y*dst.Stride:]
 		for x := 0; x < w; x++ {
@@ -49,40 +65,65 @@ func ToGrayscale(src *image.NRGBA) *image.Gray {
 			dRow[x] = bt709Luminance(r, g, bl)
 		}
 	}
-	return dst
+	return dst, nil
 }
 
 // ToGrayscaleNRGBA converts an NRGBA image to an opaque grayscale NRGBA image (R=G=B=Y, A=255).
 func ToGrayscaleNRGBA(src *image.NRGBA) *image.NRGBA {
-	gray := ToGrayscale(src)
-	return grayToNRGBA(gray)
+	dst, _ := toGrayscaleNRGBACtx(context.Background(), src)
+	return dst
+}
+
+func toGrayscaleNRGBACtx(ctx context.Context, src *image.NRGBA) (*image.NRGBA, error) {
+	gray, err := toGrayscaleCtx(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	return grayToNRGBACtx(ctx, gray)
 }
 
 // ToBiLevel converts an NRGBA image to crisp 1-bit B&W represented as 0x00 (black)
 // and 0xFF (white) pixels in an *image.Gray using the selected DitherMode.
 func ToBiLevel(src *image.NRGBA, mode DitherMode) *image.Gray {
-	gray := ToGrayscale(src)
+	dst, _ := toBiLevelCtx(context.Background(), src, mode)
+	return dst
+}
+
+func toBiLevelCtx(ctx context.Context, src *image.NRGBA, mode DitherMode) (*image.Gray, error) {
+	gray, err := toGrayscaleCtx(ctx, src)
+	if err != nil {
+		return nil, err
+	}
 	switch mode {
 	case DitherThreshold:
-		return ditherThreshold(gray, 128)
+		return ditherThresholdCtx(ctx, gray, 128)
 	case DitherOrderedBayer:
-		return ditherOrderedBayer(gray)
+		return ditherOrderedBayerCtx(ctx, gray)
 	default:
 		// DitherFloydSteinberg (default)
-		return ditherFloydSteinbergSerpentine(gray)
+		return ditherFloydSteinbergSerpentineCtx(ctx, gray)
 	}
 }
 
 // BiLevelToNRGBA converts a 0x00/0xFF *image.Gray to an opaque *image.NRGBA.
 func BiLevelToNRGBA(bw *image.Gray) *image.NRGBA {
-	return grayToNRGBA(bw)
+	dst, _ := grayToNRGBACtx(context.Background(), bw)
+	return dst
 }
 
-func grayToNRGBA(gray *image.Gray) *image.NRGBA {
+func grayToNRGBACtx(ctx context.Context, gray *image.Gray) (*image.NRGBA, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	b := gray.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		sRow := gray.Pix[y*gray.Stride:]
 		dRow := dst.Pix[y*dst.Stride:]
 		for x := 0; x < w; x++ {
@@ -94,14 +135,19 @@ func grayToNRGBA(gray *image.Gray) *image.NRGBA {
 			dRow[di+3] = 0xFF
 		}
 	}
-	return dst
+	return dst, nil
 }
 
-func ditherThreshold(gray *image.Gray, threshold uint8) *image.Gray {
+func ditherThresholdCtx(ctx context.Context, gray *image.Gray, threshold uint8) (*image.Gray, error) {
 	b := gray.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewGray(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		sRow := gray.Pix[y*gray.Stride:]
 		dRow := dst.Pix[y*dst.Stride:]
 		for x := 0; x < w; x++ {
@@ -112,14 +158,19 @@ func ditherThreshold(gray *image.Gray, threshold uint8) *image.Gray {
 			}
 		}
 	}
-	return dst
+	return dst, nil
 }
 
-func ditherOrderedBayer(gray *image.Gray) *image.Gray {
+func ditherOrderedBayerCtx(ctx context.Context, gray *image.Gray) (*image.Gray, error) {
 	b := gray.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewGray(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		sRow := gray.Pix[y*gray.Stride:]
 		dRow := dst.Pix[y*dst.Stride:]
 		mRow := bayer4x4[y&3]
@@ -134,24 +185,29 @@ func ditherOrderedBayer(gray *image.Gray) *image.Gray {
 			}
 		}
 	}
-	return dst
+	return dst, nil
 }
 
-// ditherFloydSteinbergSerpentine performs serpentine Floyd-Steinberg error diffusion
+// ditherFloydSteinbergSerpentineCtx performs serpentine Floyd-Steinberg error diffusion
 // (weights 7/16, 3/16, 5/16, 1/16, alternating L->R and R->L each scanline to
 // eliminate diagonal worm artifacts) using O(width) scratch memory.
-func ditherFloydSteinbergSerpentine(gray *image.Gray) *image.Gray {
+func ditherFloydSteinbergSerpentineCtx(ctx context.Context, gray *image.Gray) (*image.Gray, error) {
 	b := gray.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewGray(image.Rect(0, 0, w, h))
 	if w == 0 || h == 0 {
-		return dst
+		return dst, nil
 	}
 
 	currErr := make([]float32, w)
 	nextErr := make([]float32, w)
 
 	for y := 0; y < h; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		sRow := gray.Pix[y*gray.Stride:]
 		dRow := dst.Pix[y*dst.Stride:]
 		for i := range nextErr {
@@ -190,7 +246,7 @@ func ditherFloydSteinbergSerpentine(gray *image.Gray) *image.Gray {
 
 		currErr, nextErr = nextErr, currErr
 	}
-	return dst
+	return dst, nil
 }
 
 // PackBiLevelRowSubtractive packs one scanline of a 0x00/0xFF grayscale image into

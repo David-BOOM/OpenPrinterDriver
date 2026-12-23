@@ -1,9 +1,10 @@
 package discovery
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -510,14 +511,14 @@ func dedupeObservations(in []identity.Observation) []identity.Observation {
 		out = append(out, obs)
 	}
 
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Endpoint.Host != out[j].Endpoint.Host {
-			return out[i].Endpoint.Host < out[j].Endpoint.Host
+	slices.SortStableFunc(out, func(a, b identity.Observation) int {
+		if c := cmp.Compare(a.Endpoint.Host, b.Endpoint.Host); c != 0 {
+			return c
 		}
-		if out[i].Endpoint.Transport != out[j].Endpoint.Transport {
-			return out[i].Endpoint.Transport.Rank() > out[j].Endpoint.Transport.Rank()
+		if c := cmp.Compare(b.Endpoint.Transport.Rank(), a.Endpoint.Transport.Rank()); c != 0 {
+			return c
 		}
-		return out[i].Endpoint.Port < out[j].Endpoint.Port
+		return cmp.Compare(a.Endpoint.Port, b.Endpoint.Port)
 	})
 	return out
 }

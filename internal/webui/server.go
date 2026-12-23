@@ -256,10 +256,10 @@ func (s *Server) buildHandler(allowedPort int) http.Handler {
 
 	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
 	mux.HandleFunc("POST /api/jobs", s.handleSubmitJob)
-	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.handleCancelJob)
-	mux.HandleFunc("POST /api/jobs/{id}/retry", s.handleRetryJob)
-	mux.HandleFunc("POST /api/jobs/{id}/resume-duplex", s.handleResumeManualDuplex)
-	mux.HandleFunc("POST /api/jobs/{id}/confirm-retry", s.handleConfirmRetryJob)
+	mux.HandleFunc("POST /api/jobs/{id}/cancel", s.handleJobAction(s.backend.CancelJob, http.StatusOK, "Job canceled", "Canceled %s and cryptographically erased spool data."))
+	mux.HandleFunc("POST /api/jobs/{id}/retry", s.handleJobAction(s.backend.RetryJob, http.StatusAccepted, "", ""))
+	mux.HandleFunc("POST /api/jobs/{id}/resume-duplex", s.handleJobAction(s.backend.ResumeManualDuplex, http.StatusAccepted, "Manual duplex Pass 2 started", "Printing even pages for %s."))
+	mux.HandleFunc("POST /api/jobs/{id}/confirm-retry", s.handleJobAction(s.backend.ConfirmRetryJob, http.StatusAccepted, "Retry confirmed", "Re-sending %s."))
 
 	mux.HandleFunc("GET /api/diagnostics", s.handleDiagnostics)
 

@@ -3,6 +3,7 @@ package raster
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 )
@@ -92,6 +93,13 @@ func EncodePackBitsLine(dst, line []byte, unitBytes int, mode PackBitsMode) ([]b
 // EncodePackBitsPage compresses height scanlines (supplied via getRow(y)) using
 // two-level PackBits (line-repeat prefix 0..255 + whole-unit PackBits per unique line).
 func EncodePackBitsPage(w io.Writer, height, bytesPerLine, unitBytes int, mode PackBitsMode, getRow func(y int, dst []byte)) error {
+	return encodePackBitsPageCtx(context.Background(), w, height, bytesPerLine, unitBytes, mode, getRow)
+}
+
+func encodePackBitsPageCtx(ctx context.Context, w io.Writer, height, bytesPerLine, unitBytes int, mode PackBitsMode, getRow func(y int, dst []byte)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if height <= 0 || height > MaxPageDim {
 		return fmt.Errorf("%w: height %d", ErrInvalidDimensions, height)
 	}
@@ -125,6 +133,11 @@ func EncodePackBitsPage(w io.Writer, height, bytesPerLine, unitBytes int, mode P
 	repeatCount := 1
 
 	for y := 1; y < height; y++ {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		getRow(y, currRow)
 		if repeatCount < 256 && bytes.Equal(currRow, prevRow) {
 			repeatCount++
@@ -148,6 +161,13 @@ func EncodePackBitsPage(w io.Writer, height, bytesPerLine, unitBytes int, mode P
 // onRow receives the starting row index y, the repeat count (1..256), and the
 // uncompressed scanline slice (valid only for the duration of the call).
 func DecodePackBitsPage(br *bufio.Reader, height, bytesPerLine, unitBytes int, mode PackBitsMode, onRow func(y, repeat int, row []byte)) error {
+	return decodePackBitsPageCtx(context.Background(), br, height, bytesPerLine, unitBytes, mode, onRow)
+}
+
+func decodePackBitsPageCtx(ctx context.Context, br *bufio.Reader, height, bytesPerLine, unitBytes int, mode PackBitsMode, onRow func(y, repeat int, row []byte)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if height <= 0 || height > MaxPageDim {
 		return fmt.Errorf("%w: height %d", ErrInvalidDimensions, height)
 	}
@@ -163,8 +183,15 @@ func DecodePackBitsPage(br *bufio.Reader, height, bytesPerLine, unitBytes int, m
 
 	lineBuf := make([]byte, bytesPerLine)
 	unitBuf := make([]byte, unitBytes)
+	rowsSinceCheck := 0
 
 	for y := 0; y < height; {
+		if rowsSinceCheck >= 64 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rowsSinceCheck = 0
+		}
 		repByte, err := br.ReadByte()
 		if err != nil {
 			return fmt.Errorf("%w: reading line repeat byte at row %d: %v", ErrCorruptStream, y, err)
@@ -232,6 +259,7 @@ func DecodePackBitsPage(br *bufio.Reader, height, bytesPerLine, unitBytes int, m
 			onRow(y, repeatLines, lineBuf)
 		}
 		y += repeatLines
+		rowsSinceCheck += repeatLines
 	}
 	return nil
 }

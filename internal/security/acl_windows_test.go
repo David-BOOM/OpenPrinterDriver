@@ -5,8 +5,10 @@ package security
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -48,6 +50,123 @@ func TestWindowsReparsePointRejected(t *testing.T) {
 	}
 	if _, err := CreatePrivateFile(filepath.Join(junction, "evil.enc")); !errors.Is(err, ErrReparsePoint) {
 		t.Errorf("CreatePrivateFile inside junction = %v, want ErrReparsePoint", err)
+	}
+}
+
+func TestWindowsOpenPrivateFileRejectsPermissiveDACL(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Default os.WriteFile in inherited temp dir has unprotected DACL -> MUST reject.
+	inheritedPath := filepath.Join(base, "inherited.json")
+	if err := os.WriteFile(inheritedPath, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if f, err := OpenPrivateFile(inheritedPath); !errors.Is(err, ErrInsecurePermissions) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("OpenPrivateFile(inherited unprotected DACL) = %v, want ErrInsecurePermissions", err)
+	}
+
+	// 2. Protected DACL that grants access to Everyone (S-1-1-0) -> MUST reject.
+	everyonePath := filepath.Join(base, "everyone.json")
+	if err := WritePrivateFileAtomic(everyonePath, []byte("secret")); err != nil {
+		t.Fatalf("WritePrivateFileAtomic: %v", err)
+	}
+	grantProtectedDACLWithExtraSID(t, everyonePath, windows.WinWorldSid)
+	if f, err := OpenPrivateFile(everyonePath); !errors.Is(err, ErrInsecurePermissions) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("OpenPrivateFile(Everyone ACE) = %v, want ErrInsecurePermissions", err)
+	}
+
+	// 3. Protected DACL that grants access to Users (S-1-5-32-545) -> MUST reject.
+	usersPath := filepath.Join(base, "users.json")
+	if err := WritePrivateFileAtomic(usersPath, []byte("secret")); err != nil {
+		t.Fatalf("WritePrivateFileAtomic: %v", err)
+	}
+	grantProtectedDACLWithExtraSID(t, usersPath, windows.WinBuiltinUsersSid)
+	if f, err := OpenPrivateFile(usersPath); !errors.Is(err, ErrInsecurePermissions) {
+		if f != nil {
+			_ = f.Close()
+		}
+		t.Errorf("OpenPrivateFile(Users ACE) = %v, want ErrInsecurePermissions", err)
+	}
+
+	// 4. WritePrivateFileAtomic produces a valid protected DACL that OpenPrivateFile accepts,
+	//    and atomic overwrite preserves the protected DACL and new contents.
+	atomicPath := filepath.Join(base, "private_sub", "printers.json")
+	if err := WritePrivateFileAtomic(atomicPath, []byte("v1")); err != nil {
+		t.Fatalf("WritePrivateFileAtomic(v1): %v", err)
+	}
+	assertProtectedExplicitDACL(t, atomicPath)
+	if err := WritePrivateFileAtomic(atomicPath, []byte("v2-updated")); err != nil {
+		t.Fatalf("WritePrivateFileAtomic(v2): %v", err)
+	}
+	assertProtectedExplicitDACL(t, atomicPath)
+	rf, err := OpenPrivateFile(atomicPath)
+	if err != nil {
+		t.Fatalf("OpenPrivateFile(atomicPath): %v", err)
+	}
+	got, err := io.ReadAll(rf)
+	_ = rf.Close()
+	if err != nil || string(got) != "v2-updated" {
+		t.Fatalf("atomic readback = (%q, %v), want (\"v2-updated\", nil)", string(got), err)
+	}
+}
+
+func grantProtectedDACLWithExtraSID(t *testing.T, path string, extraWellKnown windows.WELL_KNOWN_SID_TYPE) {
+	t.Helper()
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	extraSID, err := windows.CreateWellKnownSid(extraWellKnown)
+	if err != nil {
+		t.Fatalf("CreateWellKnownSid: %v", err)
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(tu.User.Sid)
+	pinner.Pin(extraSID)
+
+	entries := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(tu.User.Sid),
+			},
+		},
+		{
+			AccessPermissions: windows.GENERIC_READ,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+				TrusteeValue: windows.TrusteeValueFromSID(extraSID),
+			},
+		},
+	}
+	dacl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		t.Fatalf("ACLFromEntries: %v", err)
+	}
+	err = windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, dacl, nil,
+	)
+	runtime.KeepAlive(dacl)
+	runtime.KeepAlive(tu)
+	if err != nil {
+		t.Fatalf("SetNamedSecurityInfo: %v", err)
 	}
 }
 

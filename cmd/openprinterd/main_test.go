@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"github.com/OpenPrinting/goipp"
 
 	"github.com/David-BOOM/OpenPrinterDriver/internal/health"
+	"github.com/David-BOOM/OpenPrinterDriver/internal/identity"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/ipc"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/ipp"
 	"github.com/David-BOOM/OpenPrinterDriver/internal/mockprinter"
@@ -259,7 +261,7 @@ func TestE2E_DaemonLoopbackIPP_MockHPSmartTank(t *testing.T) {
 			t.Errorf("number-up-supported=%v missing %d", nups, want)
 		}
 	}
-	if cols := ipp.GetCollections(attrsMsg.Printer, "media-col-database"); len(cols) == 0 {
+	if a, ok := ipp.FindAttr(attrsMsg.Printer, "media-col-database"); !ok || len(a.Values) == 0 {
 		t.Errorf("media-col-database missing or empty")
 	}
 	comp := ipp.GetStrings(attrsMsg.Printer, "compression-supported")
@@ -723,19 +725,26 @@ func TestCLI_ExitCodesAndReadOnlyCommands(t *testing.T) {
 	if diag.Report == nil || diag.Report.Platform.OS != runtime.GOOS {
 		t.Errorf("unexpected diagnose payload: %+v", diag)
 	}
-	if _, err := os.Stat(bundlePath); err != nil {
-		t.Errorf("expected diagnostic bundle at %s: %v", bundlePath, err)
+	if f, err := security.OpenPrivateFile(bundlePath); err != nil {
+		t.Errorf("expected private diagnostic bundle at %s: %v", bundlePath, err)
+	} else {
+		_ = f.Close()
 	}
 
-	// 7. Atomic SaveConfig / LoadConfig round-trip (schema_version=1).
+	// 7. Private atomic config.json write / LoadConfig round-trip (schema_version=1).
 	cfgIn := Config{
-		IPPPort:     16320,
-		UIPort:      16321,
-		EnableWebUI: true,
-		ForceTUI:    true,
+		SchemaVersion: ConfigSchemaVersion,
+		IPPPort:       16320,
+		UIPort:        16321,
+		EnableWebUI:   true,
+		ForceTUI:      true,
 	}
-	if err := SaveConfig(stateDir, cfgIn); err != nil {
-		t.Fatalf("SaveConfig: %v", err)
+	cfgData, err := json.Marshal(cfgIn)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if err := security.WritePrivateFileAtomic(filepath.Join(stateDir, ConfigFileName), cfgData); err != nil {
+		t.Fatalf("WritePrivateFileAtomic config: %v", err)
 	}
 	cfgOut, err := LoadConfig(stateDir)
 	if err != nil {
@@ -754,5 +763,115 @@ func TestCLI_ExitCodesAndReadOnlyCommands(t *testing.T) {
 	}
 	if got := classifyError(security.ErrCertPinMismatch).ExitCode; got != ExitCertMismatch {
 		t.Errorf("ErrCertPinMismatch exit=%d, want %d", got, ExitCertMismatch)
+	}
+}
+
+func TestPairPrinterIPPSOnlyAndCopiesValidation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.StateDir = t.TempDir()
+	cfg.IPCAddr = testIPCAddr(t)
+	cfg.EphemeralIPPPort = true
+	cfg.IPPPort = 0
+	cfg.MockPrinter = true
+	cfg.Headless = true
+	cfg.DisableTray = true
+	cfg.DryRunOS = true
+
+	d, err := StartDaemon(ctx, DaemonOptions{Config: cfg})
+	if err != nil {
+		t.Fatalf("StartDaemon: %v", err)
+	}
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = d.Shutdown(shutCtx)
+	}()
+
+	mp := d.MockPrinter()
+	if mp == nil {
+		t.Fatalf("expected mock printer")
+	}
+
+	// CSO-01: Pairing with both IPPS and plaintext IPP/RAW9100 endpoints MUST store ONLY IPPS endpoints.
+	pv, err := d.PairPrinter(ctx, webui.AddPrinterRequest{
+		DisplayName: "IPPS Strict Printer",
+		Endpoints: []identity.Endpoint{
+			{Transport: identity.TransportIPPS, Host: "127.0.0.1", Port: mp.IPPSPort(), ResourcePath: "/ipp/print"},
+			{Transport: identity.TransportIPP, Host: "127.0.0.1", Port: mp.IPPPort(), ResourcePath: "/ipp/print"},
+			{Transport: identity.TransportRAW9100, Host: "127.0.0.1", Port: 9100},
+		},
+		AcceptSPKI: mp.SPKI(),
+	})
+	if err != nil {
+		t.Fatalf("PairPrinter IPPS+plaintext: %v", err)
+	}
+	rec, ok := d.Store().Get(pv.ID)
+	if !ok {
+		t.Fatalf("paired printer %q not found in store", pv.ID)
+	}
+	if len(rec.Endpoints) == 0 {
+		t.Fatalf("expected at least 1 IPPS endpoint stored")
+	}
+	for _, ep := range rec.Endpoints {
+		if ep.Transport != identity.TransportIPPS {
+			t.Errorf("CSO-01 violation: non-IPPS endpoint %+v stored on IPPS/pinned record", ep)
+		}
+	}
+
+	// CSO-01: Pairing with AcceptSPKI != "" and ONLY plaintext endpoints MUST fail.
+	_, err = d.PairPrinter(ctx, webui.AddPrinterRequest{
+		DisplayName: "Pinned Plaintext Reject",
+		Endpoints: []identity.Endpoint{
+			{Transport: identity.TransportIPP, Host: "127.0.0.1", Port: mp.IPPPort(), ResourcePath: "/ipp/print"},
+		},
+		AcceptSPKI: mp.SPKI(),
+	})
+	if !errors.Is(err, webui.ErrBadRequest) {
+		t.Errorf("expected ErrBadRequest when pinning SPKI without IPPS endpoint, got %v", err)
+	}
+
+	// CSO-01: sendDirectOneShot MUST refuse plaintext fallback when PinnedSPKI != "".
+	pinnedPlaintextRec := identity.PrinterRecord{
+		ID:         "pinned-no-ipps",
+		PinnedSPKI: mp.SPKI(),
+		Endpoints: []identity.Endpoint{
+			{Transport: identity.TransportIPP, Host: "127.0.0.1", Port: mp.IPPPort(), ResourcePath: "/ipp/print"},
+		},
+		Capabilities: identity.Capabilities{
+			DocumentFormats: []string{raster.FormatPWGRaster},
+		},
+	}
+	if _, err := sendDirectOneShot(ctx, pinnedPlaintextRec, "doc.txt", raster.FormatTextPlain, raster.JobOptions{Copies: 1}, strings.NewReader("secret")); err == nil {
+		t.Errorf("expected sendDirectOneShot to reject pinned record with no IPPS endpoint")
+	}
+
+	// CSO-02: SubmitPrintJob MUST reject negative and >999 copies, while treating 0 as default=1.
+	for _, badCopies := range []int{-1, -100, 1000, math.MaxInt/2 + 1} {
+		_, err := d.SubmitPrintJob(ctx, webui.SubmitPrintRequest{
+			PrinterID:    pv.ID,
+			DocumentName: "bad-copies.txt",
+			ContentType:  raster.FormatTextPlain,
+			Options:      webui.PrintOptions{Copies: badCopies},
+		}, strings.NewReader("hello"))
+		if !errors.Is(err, webui.ErrBadRequest) {
+			t.Errorf("SubmitPrintJob(copies=%d) error=%v, want ErrBadRequest", badCopies, err)
+		}
+	}
+
+	// Copies == 0 defaults to 1 and succeeds.
+	jv, err := d.SubmitPrintJob(ctx, webui.SubmitPrintRequest{
+		PrinterID:    pv.ID,
+		DocumentName: "default-copies.txt",
+		ContentType:  raster.FormatTextPlain,
+		Options:      webui.PrintOptions{Copies: 0},
+	}, strings.NewReader("hello default copies"))
+	if err != nil {
+		t.Fatalf("SubmitPrintJob(copies=0) unexpected error: %v", err)
+	}
+	if jv.ID == "" {
+		t.Errorf("expected non-empty job ID for copies=0 submission")
 	}
 }

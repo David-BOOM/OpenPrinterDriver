@@ -40,9 +40,11 @@ type PayloadStore struct {
 	maxSpoolBytes int64
 	protector     *security.KeyProtector
 
-	mu         sync.Mutex
-	activeDEKs map[string][]byte
-	closed     bool
+	mu            sync.Mutex
+	activeDEKs    map[string][]byte
+	inFlightJobs  map[string]int64
+	reservedBytes int64
+	closed        bool
 }
 
 // NewPayloadStore initializes private spool directories and the OS KeyProtector.
@@ -81,6 +83,7 @@ func NewPayloadStore(stateDir string, maxJobBytes, maxSpoolBytes int64) (*Payloa
 		maxSpoolBytes: maxSpoolBytes,
 		protector:     kp,
 		activeDEKs:    make(map[string][]byte),
+		inFlightJobs:  make(map[string]int64),
 	}, nil
 }
 
@@ -101,7 +104,7 @@ func (s *PayloadStore) KeyPath(jobID string) string {
 
 // HasJobFiles reports whether either the .enc or .key file exists on disk for jobID.
 func (s *PayloadStore) HasJobFiles(jobID string) bool {
-	if !isValidJobID(jobID) {
+	if security.ValidateJobID(jobID) != nil {
 		return false
 	}
 	if _, err := os.Stat(s.EncPath(jobID)); err == nil {
@@ -113,14 +116,22 @@ func (s *PayloadStore) HasJobFiles(jobID string) bool {
 	return false
 }
 
-// TotalBytes returns the total bytes currently occupied in spool/jobs.
+// TotalBytes returns the total bytes currently occupied in spool/jobs plus any
+// in-flight reserved quota bytes.
 func (s *PayloadStore) TotalBytes() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.totalBytesLocked()
+	committed, err := s.committedDiskBytesLocked()
+	if err != nil {
+		return 0, err
+	}
+	return committed + s.reservedBytes, nil
 }
 
-func (s *PayloadStore) totalBytesLocked() (int64, error) {
+// committedDiskBytesLocked sums sizes of files in spool/jobs belonging to jobs
+// that are NOT currently in flight (in-flight jobs are counted via s.reservedBytes
+// to avoid both double-counting and stale Windows directory-entry sizes on open files).
+func (s *PayloadStore) committedDiskBytesLocked() (int64, error) {
 	entries, err := os.ReadDir(s.jobsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -133,6 +144,11 @@ func (s *PayloadStore) totalBytesLocked() (int64, error) {
 		if e.IsDir() {
 			continue
 		}
+		if id, ok := jobIDFromSpoolFile(e.Name()); ok {
+			if _, inFlight := s.inFlightJobs[id]; inFlight {
+				continue
+			}
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
@@ -142,13 +158,25 @@ func (s *PayloadStore) totalBytesLocked() (int64, error) {
 	return total, nil
 }
 
+func jobIDFromSpoolFile(name string) (string, bool) {
+	switch {
+	case strings.HasSuffix(name, ".enc"):
+		return strings.TrimSuffix(name, ".enc"), true
+	case strings.HasSuffix(name, ".key"):
+		return strings.TrimSuffix(name, ".key"), true
+	default:
+		return "", false
+	}
+}
+
 // WriteJob streams src directly into an AES-256-GCM authenticated .enc file with
 // a freshly generated 256-bit DEK persisted via KeyProtector (.key).
 // Enforces hard per-job (256 MiB) and total spool disk (1 GiB) quotas without
-// ever writing plaintext to disk.
+// ever writing plaintext to disk, reserving in-flight bytes under s.mu so
+// concurrent uploads cannot overshoot the spool quota.
 func (s *PayloadStore) WriteJob(jobID string, src io.Reader) (plainBytes int64, encBytes int64, err error) {
-	if !isValidJobID(jobID) {
-		return 0, 0, fmt.Errorf("%w: %q", ErrInvalidJobID, jobID)
+	if vErr := security.ValidateJobID(jobID); vErr != nil {
+		return 0, 0, fmt.Errorf("%w: %w", ErrInvalidJobID, vErr)
 	}
 	if src == nil {
 		src = bytes.NewReader(nil)
@@ -159,13 +187,52 @@ func (s *PayloadStore) WriteJob(jobID string, src io.Reader) (plainBytes int64, 
 		s.mu.Unlock()
 		return 0, 0, errors.New("spool: payload store closed")
 	}
-	usedBytes, err := s.totalBytesLocked()
-	s.mu.Unlock()
+	if _, busy := s.inFlightJobs[jobID]; busy {
+		s.mu.Unlock()
+		return 0, 0, fmt.Errorf("spool: concurrent write for job %q", jobID)
+	}
+	usedBytes, err := s.committedDiskBytesLocked()
 	if err != nil {
+		s.mu.Unlock()
 		return 0, 0, fmt.Errorf("spool: measure spool usage: %w", err)
 	}
+	usedBytes += s.reservedBytes
 	if usedBytes >= s.maxSpoolBytes {
+		s.mu.Unlock()
 		return 0, 0, ErrSpoolQuotaExceeded
+	}
+	s.inFlightJobs[jobID] = 0
+	s.mu.Unlock()
+
+	releaseReservation := func() {
+		s.mu.Lock()
+		if r, ok := s.inFlightJobs[jobID]; ok {
+			s.reservedBytes -= r
+			delete(s.inFlightJobs, jobID)
+		}
+		s.mu.Unlock()
+	}
+	defer releaseReservation()
+
+	reserveBytes := func(delta int64) error {
+		if delta <= 0 {
+			return nil
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed {
+			return errors.New("spool: payload store closed")
+		}
+		committed, mErr := s.committedDiskBytesLocked()
+		if mErr != nil {
+			return fmt.Errorf("spool: measure spool usage: %w", mErr)
+		}
+		if committed+s.reservedBytes+delta > s.maxSpoolBytes {
+			return ErrSpoolQuotaExceeded
+		}
+		s.inFlightJobs[jobID] += delta
+		s.reservedBytes += delta
+		return nil
 	}
 
 	dek, err := security.GenerateDEK()
@@ -184,9 +251,8 @@ func (s *PayloadStore) WriteJob(jobID string, src io.Reader) (plainBytes int64, 
 		return 0, 0, fmt.Errorf("spool: wrap DEK: %w", err)
 	}
 
-	remainingDisk := s.maxSpoolBytes - usedBytes
-	if int64(len(wrappedKey)) >= remainingDisk {
-		return 0, 0, ErrSpoolQuotaExceeded
+	if err := reserveBytes(int64(len(wrappedKey))); err != nil {
+		return 0, 0, err
 	}
 
 	keyPath := s.KeyPath(jobID)
@@ -220,7 +286,7 @@ func (s *PayloadStore) WriteJob(jobID string, src io.Reader) (plainBytes int64, 
 	}
 
 	qr := &quotaReader{r: src, limit: s.maxJobBytes}
-	qw := &quotaWriter{w: ef, limit: remainingDisk - int64(len(wrappedKey))}
+	qw := &quotaWriter{w: ef, reserve: reserveBytes}
 
 	plainBytes, encErr := security.EncryptStream(qw, qr, dek)
 	if encErr != nil {
@@ -261,6 +327,10 @@ func (s *PayloadStore) WriteJob(jobID string, src io.Reader) (plainBytes int64, 
 	dekCopy := make([]byte, len(dek))
 	copy(dekCopy, dek)
 	s.activeDEKs[jobID] = dekCopy
+	if r, ok := s.inFlightJobs[jobID]; ok {
+		s.reservedBytes -= r
+		delete(s.inFlightJobs, jobID)
+	}
 	s.mu.Unlock()
 
 	return plainBytes, qw.written, nil
@@ -270,8 +340,8 @@ func (s *PayloadStore) WriteJob(jobID string, src io.Reader) (plainBytes int64, 
 // On daemon restart, the DEK is transparently unwrapped from <job-id>.key via
 // KeyProtector. The temporary DEK copy is zeroized immediately upon return.
 func (s *PayloadStore) DecryptJob(jobID string, dst io.Writer) (int64, error) {
-	if !isValidJobID(jobID) {
-		return 0, fmt.Errorf("%w: %q", ErrInvalidJobID, jobID)
+	if vErr := security.ValidateJobID(jobID); vErr != nil {
+		return 0, fmt.Errorf("%w: %w", ErrInvalidJobID, vErr)
 	}
 
 	dek, err := s.loadDEKCopy(jobID)
@@ -299,8 +369,8 @@ func (s *PayloadStore) DecryptJob(jobID string, dst io.Writer) (int64, error) {
 // OpenJobReader returns a streaming io.ReadCloser that decrypts jobID's payload
 // on the fly without writing plaintext to disk.
 func (s *PayloadStore) OpenJobReader(jobID string) (io.ReadCloser, error) {
-	if !isValidJobID(jobID) {
-		return nil, fmt.Errorf("%w: %q", ErrInvalidJobID, jobID)
+	if vErr := security.ValidateJobID(jobID); vErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidJobID, vErr)
 	}
 
 	dek, err := s.loadDEKCopy(jobID)
@@ -318,13 +388,28 @@ func (s *PayloadStore) OpenJobReader(jobID string) (io.ReadCloser, error) {
 	}
 
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer security.Zeroize(dek)
-		defer ef.Close()
 		_, decErr := security.DecryptStream(pw, ef, dek)
+		// Close file handle BEFORE signaling EOF on the pipe so Windows can
+		// immediately unlink .enc on job completion without ERROR_SHARING_VIOLATION.
+		_ = ef.Close()
 		_ = pw.CloseWithError(decErr)
 	}()
-	return pr, nil
+	return &jobPipeReader{PipeReader: pr, done: done}, nil
+}
+
+type jobPipeReader struct {
+	*io.PipeReader
+	done <-chan struct{}
+}
+
+func (r *jobPipeReader) Close() error {
+	err := r.PipeReader.Close()
+	<-r.done
+	return err
 }
 
 func (s *PayloadStore) loadDEKCopy(jobID string) ([]byte, error) {
@@ -381,8 +466,8 @@ func (s *PayloadStore) loadDEKCopy(jobID string) ([]byte, error) {
 // WipeJob performs immediate cryptographic erasure for jobID: zeroizes the DEK
 // in RAM and deletes both <job-id>.key and <job-id>.enc from disk.
 func (s *PayloadStore) WipeJob(jobID string) error {
-	if !isValidJobID(jobID) {
-		return fmt.Errorf("%w: %q", ErrInvalidJobID, jobID)
+	if vErr := security.ValidateJobID(jobID); vErr != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidJobID, vErr)
 	}
 
 	s.mu.Lock()
@@ -394,7 +479,16 @@ func (s *PayloadStore) WipeJob(jobID string) error {
 
 	var firstErr error
 	for _, p := range []string{s.KeyPath(jobID), s.EncPath(jobID)} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+		var err error
+		for attempt := 0; attempt < 5; attempt++ {
+			err = os.Remove(p)
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				err = nil
+				break
+			}
+			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+		}
+		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -422,17 +516,8 @@ func (s *PayloadStore) GarbageCollect(isKnownActive func(jobID string) bool, orp
 		if e.IsDir() {
 			continue
 		}
-		name := e.Name()
-		var jobID string
-		switch {
-		case strings.HasSuffix(name, ".enc"):
-			jobID = strings.TrimSuffix(name, ".enc")
-		case strings.HasSuffix(name, ".key"):
-			jobID = strings.TrimSuffix(name, ".key")
-		default:
-			continue
-		}
-		if !isValidJobID(jobID) {
+		jobID, ok := jobIDFromSpoolFile(e.Name())
+		if !ok || security.ValidateJobID(jobID) != nil {
 			continue
 		}
 		info, infoErr := e.Info()
@@ -447,6 +532,12 @@ func (s *PayloadStore) GarbageCollect(isKnownActive func(jobID string) bool, orp
 
 	wiped := 0
 	for jobID, mod := range newestMod {
+		s.mu.Lock()
+		_, inFlight := s.inFlightJobs[jobID]
+		s.mu.Unlock()
+		if inFlight {
+			continue
+		}
 		if isKnownActive != nil && isKnownActive(jobID) {
 			continue
 		}
@@ -479,19 +570,6 @@ func (s *PayloadStore) Close() error {
 	return nil
 }
 
-func isValidJobID(id string) bool {
-	if len(id) == 0 || len(id) > 128 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
-}
-
 type quotaReader struct {
 	r        io.Reader
 	limit    int64
@@ -522,15 +600,20 @@ func (q *quotaReader) Read(p []byte) (int, error) {
 
 type quotaWriter struct {
 	w        io.Writer
-	limit    int64
+	reserve  func(int64) error
 	written  int64
 	exceeded bool
 }
 
 func (q *quotaWriter) Write(p []byte) (int, error) {
-	if q.exceeded || q.written+int64(len(p)) > q.limit {
-		q.exceeded = true
+	if q.exceeded {
 		return 0, ErrSpoolQuotaExceeded
+	}
+	if err := q.reserve(int64(len(p))); err != nil {
+		if errors.Is(err, ErrSpoolQuotaExceeded) {
+			q.exceeded = true
+		}
+		return 0, err
 	}
 	n, err := q.w.Write(p)
 	q.written += int64(n)

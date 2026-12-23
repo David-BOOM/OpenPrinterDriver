@@ -36,13 +36,18 @@ func Process(ctx context.Context, input io.Reader, inputFormat string, opts JobO
 		return ProcessResult{}, err
 	}
 
+	if opts.Copies < 0 || opts.Copies > MaxCopiesPerJob {
+		return ProcessResult{}, fmt.Errorf("%w: %d (allowed 1..%d)", ErrInvalidCopies, opts.Copies, MaxCopiesPerJob)
+	}
+
 	opts = normalizeJobOptions(opts)
 	if opts.TargetDPI > MaxDPI {
 		return ProcessResult{}, fmt.Errorf("%w: %d", ErrInvalidDPI, opts.TargetDPI)
 	}
+	pageTimeout := defaultPerPageTimeout
 
-	// 1. Decode incoming stream.
-	pages, err := DecodeInput(input, inputFormat, opts)
+	// 1. Decode incoming stream (with per-page 30s deadline cap & cancellation).
+	pages, err := decodeInputCtx(ctx, input, inputFormat, opts, pageTimeout)
 	if err != nil {
 		return ProcessResult{}, err
 	}
@@ -78,9 +83,9 @@ func Process(ctx context.Context, input io.Reader, inputFormat string, opts JobO
 		return ProcessResult{}, err
 	}
 
-	// 3. Software N-up imposition (F1 double-imposition guard inside ImposeNUp).
+	// 3. Software N-up imposition (F1 double-imposition guard inside imposeNUpCtx).
 	if !opts.AlreadyImposed && opts.NUp > 1 {
-		pages, err = ImposeNUp(pages, opts)
+		pages, err = imposeNUpCtx(ctx, pages, opts, pageTimeout)
 		if err != nil {
 			return ProcessResult{}, err
 		}
@@ -89,17 +94,41 @@ func Process(ctx context.Context, input io.Reader, inputFormat string, opts JobO
 		return ProcessResult{}, err
 	}
 
-	// 4. Color / Grayscale / 1-bit B&W conversion (F2 & F3).
+	// 4. Color / Grayscale / 1-bit B&W conversion (F2 & F3) with per-page 30s deadline.
 	switch opts.ColorMode {
 	case ColorModeGrayscale:
 		for i := range pages {
-			pages[i].Image = ToGrayscaleNRGBA(pages[i].Image)
+			err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+				img, convErr := toGrayscaleNRGBACtx(pctx, pages[i].Image)
+				if convErr != nil {
+					return convErr
+				}
+				pages[i].Image = img
+				return nil
+			})
+			if err != nil {
+				return ProcessResult{}, err
+			}
 		}
 		// F3 invariant: always pair grayscale with IPP print-color-mode=monochrome.
 		res.DownstreamColorMode = "monochrome"
 	case ColorModeBiLevel:
 		for i := range pages {
-			pages[i].Image = BiLevelToNRGBA(ToBiLevel(pages[i].Image, opts.DitherMode))
+			err := runWithPageTimeout(ctx, pageTimeout, func(pctx context.Context) error {
+				bw, convErr := toBiLevelCtx(pctx, pages[i].Image, opts.DitherMode)
+				if convErr != nil {
+					return convErr
+				}
+				img, convErr := grayToNRGBACtx(pctx, bw)
+				if convErr != nil {
+					return convErr
+				}
+				pages[i].Image = img
+				return nil
+			})
+			if err != nil {
+				return ProcessResult{}, err
+			}
 		}
 		if opts.SupportsBlack1 && opts.OutputFormat == FormatPWGRaster {
 			res.DownstreamColorMode = "bi-level"
@@ -136,6 +165,9 @@ func Process(ctx context.Context, input io.Reader, inputFormat string, opts JobO
 		}
 		res.DownstreamSides = string(DuplexSimplex)
 	}
+	if err := ctx.Err(); err != nil {
+		return ProcessResult{}, err
+	}
 
 	// Handle empty even pass in manual duplex (e.g., 1-page document pass 2).
 	if len(pages) == 0 {
@@ -168,16 +200,16 @@ func Process(ctx context.Context, input io.Reader, inputFormat string, opts JobO
 		return ProcessResult{}, err
 	}
 
-	// 7. Encode to target PDL.
+	// 7. Encode to target PDL (with per-page 30s deadline cap & cancellation).
 	switch opts.OutputFormat {
 	case FormatPWGRaster:
-		err = EncodePWG(output, pages, opts)
+		err = encodePWGCtx(ctx, output, pages, opts, pageTimeout)
 	case FormatURF:
-		err = EncodeURF(output, pages, opts)
+		err = encodeURFCtx(ctx, output, pages, opts, pageTimeout)
 	case FormatPCLm:
-		err = EncodePCLm(output, pages, opts)
+		err = encodePCLmCtx(ctx, output, pages, opts, pageTimeout)
 	case FormatPCL5e:
-		err = EncodePCL5e(output, pages, opts)
+		err = encodePCL5eCtx(ctx, output, pages, opts, pageTimeout)
 	default:
 		return ProcessResult{}, fmt.Errorf("%w: output format %q", ErrInvalidFormat, opts.OutputFormat)
 	}
@@ -227,10 +259,16 @@ func normalizeJobOptions(opts JobOptions) JobOptions {
 }
 
 func unrollCopies(pages []PageCanvas, copies int, collate, isHardwareDuplex bool) ([]PageCanvas, error) {
-	total := len(pages) * copies
-	if total > MaxPagesPerJob {
+	if copies < 1 || copies > MaxCopiesPerJob {
+		return nil, fmt.Errorf("%w: copies %d out of range 1..%d", ErrInvalidCopies, copies, MaxCopiesPerJob)
+	}
+	if len(pages) == 0 {
+		return nil, nil
+	}
+	if copies > MaxPagesPerJob/len(pages) {
 		return nil, fmt.Errorf("%w: unrolling %d copies of %d pages exceeds %d", ErrTooManyPages, copies, len(pages), MaxPagesPerJob)
 	}
+	total := len(pages) * copies
 	out := make([]PageCanvas, 0, total)
 	if collate {
 		for c := 0; c < copies; c++ {

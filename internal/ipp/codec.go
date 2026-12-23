@@ -378,7 +378,7 @@ func valueToString(v goipp.Value) (string, bool) {
 	case goipp.TextWithLang:
 		return x.Text, true
 	case goipp.Binary:
-		return string(x), true
+		return security.StripControlAndBidi(string(x), maxSanitizedTextLen), true
 	default:
 		return "", false
 	}
@@ -459,21 +459,6 @@ func GetResolutionsDPI(attrs goipp.Attributes, name string) []int {
 		if dpi > 0 && !seen[dpi] {
 			seen[dpi] = true
 			out = append(out, dpi)
-		}
-	}
-	return out
-}
-
-// GetCollections extracts all collection values for name.
-func GetCollections(attrs goipp.Attributes, name string) []goipp.Collection {
-	a, ok := FindAttr(attrs, name)
-	if !ok || len(a.Values) == 0 {
-		return nil
-	}
-	out := make([]goipp.Collection, 0, len(a.Values))
-	for _, v := range a.Values {
-		if col, ok := v.V.(goipp.Collection); ok {
-			out = append(out, col)
 		}
 	}
 	return out
