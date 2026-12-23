@@ -29,7 +29,56 @@ OpenPrinterDriver removes WSD and brittle vendor drivers from the printing path.
 
 OpenPrinterDriver ships as a single static `CGO_ENABLED=0` binary. Launching `openprinterd` with no arguments opens the **Native Desktop UI** directly with zero admin elevation, zero browser window, and **port `16311` closed by default**.
 
-### 1. Build from Source
+### Option A: Download a Prebuilt Release (Fastest, No Go Needed)
+
+Download the archive for your OS and CPU architecture from [GitHub Releases](https://github.com/David-BOOM/OpenPrinterDriver/releases/latest):
+
+| OS / Architecture | Release Archive |
+| :--- | :--- |
+| **Windows 10 / 11 (x64)** | `openprinterd-v0.1.0-windows-amd64.zip` |
+| **Windows 11 (ARM64)** | `openprinterd-v0.1.0-windows-arm64.zip` |
+| **macOS (Apple Silicon / M-series)** | `openprinterd-v0.1.0-darwin-arm64.tar.gz` |
+| **macOS (Intel)** | `openprinterd-v0.1.0-darwin-amd64.tar.gz` |
+| **Linux (x64)** | `openprinterd-v0.1.0-linux-amd64.tar.gz` |
+| **Linux (ARM64)** | `openprinterd-v0.1.0-linux-arm64.tar.gz` |
+| **Checksums** | `SHA256SUMS.txt` |
+
+Verify the download checksum (optional, recommended):
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\openprinterd-v0.1.0-windows-amd64.zip -Algorithm SHA256
+```
+
+```sh
+# macOS / Linux
+sha256sum -c --ignore-missing SHA256SUMS.txt
+# (or on macOS without coreutils: shasum -a 256 -c SHA256SUMS.txt)
+```
+
+Unpack and run immediately (zero admin needed for portable mode):
+
+```powershell
+# Windows (PowerShell)
+Expand-Archive .\openprinterd-v0.1.0-windows-amd64.zip -DestinationPath .
+cd .\openprinterd-v0.1.0-windows-amd64
+.\openprinterd.exe
+# Optional: install background service (elevated PowerShell)
+.\install.ps1
+```
+
+```sh
+# macOS / Linux
+tar -xzf openprinterd-v0.1.0-<os>-<arch>.tar.gz
+cd openprinterd-v0.1.0-<os>-<arch>
+./openprinterd
+# Optional: install user LaunchAgent (macOS) or systemd --user unit (Linux)
+./install.sh
+```
+
+> **Note on unsigned open-source binaries:** Prebuilt binaries are not yet commercially code-signed. On Windows SmartScreen, click **More info** -> **Run anyway** after checking `SHA256SUMS.txt`. On macOS Gatekeeper, clear the quarantine attribute with `xattr -dr com.apple.quarantine ./openprinterd` after verifying the checksum.
+
+### Option B: Build from Source
 
 Prerequisites: **Go 1.27+** (no C compiler or CGO needed).
 
@@ -266,6 +315,12 @@ for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 
   GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 \
     go build -trimpath -ldflags="-s -w" -o "dist/openprinterd-${target/\//-}" ./cmd/openprinterd
 done
+```
+
+Package all 6 release archives and `SHA256SUMS.txt`:
+
+```sh
+go run scripts/package_release.go --version 0.1.0 --out dist/release
 ```
 
 ## Documentation
